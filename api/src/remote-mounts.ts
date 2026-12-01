@@ -1,6 +1,7 @@
-/* Remote mounts: read-only trees a caller describes in `remote_mounts`
+/* Remote mounts: copy-on-write trees a caller describes in `remote_mounts`
  * (docs/remote-mounts/README.md). This module is pure policy plus the on-disk
  * tree builder; job.ts supplies the byte fetch and nsjail.ts binds the result. */
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as fsp from 'fs/promises';
 import * as os from 'os';
@@ -319,10 +320,25 @@ if _mounts and _nonce:
 
 export interface MaterializedRemoteMounts {
     root: string;
-    /** Read-only binds for the jail: host source -> in-jail destination. */
-    binds: Array<{ src: string; dst: string }>;
+    /** Copy-on-write binds for the jail: host source -> in-jail destination. */
+    binds: Array<{ src: string; dst: string; rw?: boolean }>;
     mountPaths: string[];
+    /** Per tree: declared entry paths and the sha256 of each loaded file at materialize time. */
+    trees: Array<{
+        src: string;
+        /** `src` after realpath, taken once at materialize time (what /proc/self/fd must resolve under). */
+        realSrc: string;
+        dst: string;
+        declared: Set<string>;
+        hashes: Map<string, string>;
+    }>;
 }
+
+/** Hands a mount dir or loaded file to the sandbox user (see Job.ownMountPath). */
+export type OwnMountPath = (
+    target: string,
+    type: 'file' | 'directory',
+) => Promise<void>;
 
 export type FetchMountObject = (
     file: RemoteMountFile,
@@ -362,6 +378,7 @@ export async function materializeRemoteMounts(
     maxFileBytes: number,
     signal?: AbortSignal,
     concurrency = 1,
+    own?: OwnMountPath,
 ): Promise<MaterializedRemoteMounts> {
     const abortReason = (s: AbortSignal): Error =>
         s.reason instanceof Error ? s.reason : new Error('aborted');
@@ -371,18 +388,35 @@ export async function materializeRemoteMounts(
         await fsp.chmod(root, 0o755);
         const hookDir = path.join(root, 'hook');
         await fsp.mkdir(hookDir, { mode: 0o700 });
-        await writeExclusive(path.join(hookDir, 'sitecustomize.py'), 0o444, h => h.writeFile(PYTHON_HOOK_SOURCE));
-        const dirs: string[] = [hookDir];
+        await writeExclusive(path.join(hookDir, 'sitecustomize.py'), 0o444, h =>
+            h.writeFile(PYTHON_HOOK_SOURCE),
+        );
+        const mountDirs: string[] = [];
+        const trees: MaterializedRemoteMounts['trees'] = [];
         const binds: MaterializedRemoteMounts['binds'] = [
             { src: hookDir, dst: REMOTE_MOUNTS_HOOK_DST },
         ];
-        const downloads: Array<{ file: RemoteMountFile; dest: string }> = [];
+        const downloads: Array<{
+            file: RemoteMountFile;
+            dest: string;
+            rel: string;
+            hashes: Map<string, string>;
+        }> = [];
 
         for (const [i, mount] of mounts.entries()) {
             const tree = path.join(root, `m${i}`);
             await fsp.mkdir(tree, { mode: 0o700 });
-            dirs.push(tree);
-            binds.push({ src: tree, dst: mount.path });
+            mountDirs.push(tree);
+            binds.push({ src: tree, dst: mount.path, rw: true });
+            const declared = new Set<string>();
+            const hashes = new Map<string, string>();
+            trees.push({
+                src: tree,
+                realSrc: await fsp.realpath(tree),
+                dst: mount.path,
+                declared,
+                hashes,
+            });
             const made = new Set<string>();
             const ensureDir = async (rel: string): Promise<void> => {
                 if (made.has(rel)) return;
@@ -390,15 +424,21 @@ export async function materializeRemoteMounts(
                 if (parent !== '.') await ensureDir(parent);
                 await fsp.mkdir(inside(tree, rel), { mode: 0o700 });
                 made.add(rel);
-                dirs.push(inside(tree, rel));
+                mountDirs.push(inside(tree, rel));
             };
             for (const entry of mount.entries) {
+                if (entry.type === 'file') declared.add(entry.path);
                 const parent = path.posix.dirname(entry.path);
                 if (parent !== '.') await ensureDir(parent);
                 if (entry.type === 'dir') {
                     await ensureDir(entry.path);
                 } else if (entry.file) {
-                    downloads.push({ file: entry.file, dest: inside(tree, entry.path) });
+                    downloads.push({
+                        file: entry.file,
+                        dest: inside(tree, entry.path),
+                        rel: entry.path,
+                        hashes,
+                    });
                 } else {
                     await writeExclusive(inside(tree, entry.path), 0o000);
                 }
@@ -416,25 +456,33 @@ export async function materializeRemoteMounts(
                 const job = downloads[next++];
                 if (!job) return;
                 try {
-                    await download(job.file, job.dest, controller.signal);
+                    await download(job, controller.signal);
                 } catch (error) {
                     failure ??= { error };
                     controller.abort(error);
                 }
             }
         };
-        const download = async (file: RemoteMountFile, dest: string, s: AbortSignal): Promise<void> => {
-            const response = await fetchObject(file, s);
+        const download = async (
+            job: (typeof downloads)[number],
+            s: AbortSignal,
+        ): Promise<void> => {
+            const response = await fetchObject(job.file, s);
             try {
-                await writeExclusive(dest, 0o444, async h => {
+                const digest = crypto.createHash('sha256');
+                await writeExclusive(job.dest, 0o600, async h => {
                     let total = 0;
                     for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
                         total += chunk.byteLength;
                         if (total > maxFileBytes)
-                            throw new Error(`Remote mount file exceeds ${maxFileBytes} bytes`);
+                            throw new Error(
+                                `Remote mount file exceeds ${maxFileBytes} bytes`,
+                            );
+                        digest.update(chunk);
                         await h.write(chunk);
                     }
                 });
+                job.hashes.set(job.rel, digest.digest('hex'));
             } catch (error) {
                 await response.body?.cancel().catch(() => {});
                 throw error;
@@ -442,7 +490,15 @@ export async function materializeRemoteMounts(
         };
         try {
             await Promise.all(
-                Array.from({ length: Math.max(1, Math.min(concurrency, downloads.length)) }, worker),
+                Array.from(
+                    {
+                        length: Math.max(
+                            1,
+                            Math.min(concurrency, downloads.length),
+                        ),
+                    },
+                    worker,
+                ),
             );
         } finally {
             signal?.removeEventListener('abort', onAbort);
@@ -450,10 +506,14 @@ export async function materializeRemoteMounts(
         if (failure) throw failure.error;
         if (signal?.aborted) throw abortReason(signal);
 
-        /* Deepest first so a parent is sealed only after its children. */
-        for (const dir of dirs.sort((a, b) => b.length - a.length))
-            await fsp.chmod(dir, 0o555);
-        return { root, binds, mountPaths: mounts.map(m => m.path) };
+        /* Mount trees are copy-on-write scratch: dirs and loaded files go to the
+         * sandbox user (stubs stay 0000 and runner-owned). Only the hook dir is sealed. */
+        if (own) {
+            for (const dir of mountDirs) await own(dir, 'directory');
+            for (const d of downloads) await own(d.dest, 'file');
+        }
+        await fsp.chmod(hookDir, 0o555);
+        return { root, binds, mountPaths: mounts.map(m => m.path), trees };
     } catch (error) {
         await removeRemoteMounts(root);
         throw error;
@@ -484,7 +544,9 @@ export async function removeRemoteMounts(root: string): Promise<void> {
 }
 
 /** Startup sweep: removes `codeapi-remote-mounts-*` trees a crashed runner left in `dir`. */
-export async function sweepRemoteMountTrees(dir: string = os.tmpdir()): Promise<number> {
+export async function sweepRemoteMountTrees(
+    dir: string = os.tmpdir(),
+): Promise<number> {
     const names = await fsp.readdir(dir).catch(() => [] as string[]);
     let removed = 0;
     for (const name of names) {
@@ -493,4 +555,247 @@ export async function sweepRemoteMountTrees(dir: string = os.tmpdir()): Promise<
         removed++;
     }
     return removed;
+}
+
+export interface RemoteMountChange {
+    hostPath: string;
+    /** Absolute in-jail path, e.g. /mnt/google-drive/Testing/x.xlsx. */
+    mountPath: string;
+    name: string;
+    change: 'modified' | 'created';
+    size: number;
+    /** Verified fd (see openMountFile) the upload must read from; the caller closes it.
+     * Absent when the file was readable by no one (modified, unhashable) or past the handle budget. */
+    handle?: fsp.FileHandle;
+}
+
+/* Bounds the post-run walk across ALL trees of a job: 5000 declared entries plus room for new ones. */
+const MAX_CHANGE_WALK_ENTRIES = 20000;
+
+/** Resolves an open fd to the real path it points at, or undefined when unknown. */
+export type FdPathResolver = (fd: number) => string | undefined;
+
+const procFdPath: FdPathResolver = fd => {
+    try {
+        return fs.readlinkSync(`/proc/self/fd/${fd}`);
+    } catch {
+        return undefined; // no /proc/self/fd (non-Linux dev machines)
+    }
+};
+
+/** True/false when the fd resolves inside/outside `root`; undefined when it cannot be resolved. */
+export function fdInsideRoot(
+    fd: number,
+    root: string,
+    resolve: FdPathResolver = procFdPath,
+): boolean | undefined {
+    const real = resolve(fd);
+    return real === undefined ? undefined : real.startsWith(`${root}/`);
+}
+
+/** The ONE way a mount file's content is read. Opens without following a final symlink
+ * and without blocking on a FIFO, requires a regular file, and ties the fd to the tree
+ * (/proc/self/fd must resolve under `realSrc`; without /proc, the parents-are-real-dirs
+ * check). The caller hashes and uploads from the returned handle and closes it; the name
+ * is never trusted again. */
+export async function openMountFile(
+    tree: { src: string; realSrc: string },
+    rel: string,
+    resolve: FdPathResolver = procFdPath,
+): Promise<fsp.FileHandle> {
+    const handle = await fsp.open(
+        path.join(tree.src, rel),
+        fs.constants.O_RDONLY |
+            fs.constants.O_NOFOLLOW |
+            fs.constants.O_NONBLOCK,
+    );
+    try {
+        if (!(await handle.stat()).isFile())
+            throw Object.assign(new Error('not a regular file'), {
+                code: 'ENOTREG',
+            });
+        const inside = fdInsideRoot(handle.fd, tree.realSrc, resolve);
+        if (
+            inside === false ||
+            (inside === undefined && !(await parentsAreRealDirs(tree.src, rel)))
+        )
+            throw Object.assign(new Error('file is outside the mount tree'), {
+                code: 'EOUTSIDE',
+            });
+        return handle;
+    } catch (error) {
+        await handle.close().catch(() => {});
+        throw error;
+    }
+}
+
+async function sha256Handle(handle: fsp.FileHandle): Promise<string> {
+    const digest = crypto.createHash('sha256');
+    for await (const chunk of handle.createReadStream({
+        start: 0,
+        autoClose: false,
+    }))
+        digest.update(chunk as Buffer);
+    return digest.digest('hex');
+}
+
+/** True when every directory between `src` and `rel`'s last component is a real
+ * directory: lstat/O_NOFOLLOW only guard the last component, and the sandbox user
+ * can swap a parent for a symlink to a host path. */
+async function parentsAreRealDirs(src: string, rel: string): Promise<boolean> {
+    const parts = rel.split('/').slice(0, -1);
+    let dir = src;
+    for (const part of parts) {
+        dir = path.join(dir, part);
+        const st = await fsp.lstat(dir).catch(() => undefined);
+        if (!st?.isDirectory()) return false;
+    }
+    return true;
+}
+
+/** Loaded files are checked first by their known path (so a modification is
+ * found whatever the walk does), then each tree is walked with lstat only
+ * (symlinks, special files and dirs are never followed or reported) for new
+ * regular files. Stubs, deleted files and names failing the entry-path rules
+ * are ignored. A loaded file whose path (or a parent) became a symlink or
+ * special file is skipped and `onTruncated(mountPath, 'unreadable')` is called.
+ * Content is only ever read through openMountFile's verified fd (never from a
+ * walked name); the walk yields names and lstat types only. A file that cannot
+ * be opened for permissions counts as modified without a handle (the caller
+ * cannot upload it); one whose hash read fails is unreadable. Up to
+ * `maxHandles` (default 0) changes carry their open handle (the caller closes them).
+ * Hashing is streamed and not size-capped; the caller rejects an oversized
+ * modified file. The walk cap is one budget across all trees; a walk cut
+ * short by it calls `onTruncated` with the mount path and 'max_files'. */
+export async function findRemoteMountChanges(
+    state: MaterializedRemoteMounts,
+    onTruncated?: (
+        mountPath: string,
+        reason: 'max_files' | 'unreadable',
+    ) => void,
+    resolve?: FdPathResolver,
+    maxHandles = 0,
+): Promise<RemoteMountChange[]> {
+    const out: RemoteMountChange[] = [];
+    let visited = 0;
+    let kept = 0;
+    try {
+        for (const tree of state.trees) {
+            const reported = new Set<string>();
+            const report = (
+                rel: string,
+                size: number,
+                change: 'modified' | 'created',
+                handle?: fsp.FileHandle,
+            ): boolean => {
+                if (reported.has(rel)) return false;
+                reported.add(rel);
+                out.push({
+                    hostPath: path.join(tree.src, rel),
+                    mountPath: `${tree.dst}/${rel}`,
+                    name: path.basename(rel),
+                    change,
+                    size,
+                    handle,
+                });
+                return true;
+            };
+            /* Opens through the verified fd, hashes from it when `original` is
+             * given, and keeps the handle on the change while budget remains. */
+            const readOne = async (
+                rel: string,
+                original?: string,
+            ): Promise<void> => {
+                const mountPath = `${tree.dst}/${rel}`;
+                let handle: fsp.FileHandle;
+                try {
+                    handle = await openMountFile(tree, rel, resolve);
+                } catch (error) {
+                    const code = (error as NodeJS.ErrnoException).code;
+                    if (code === 'ENOENT') return;
+                    if (
+                        original !== undefined &&
+                        (code === 'EACCES' || code === 'EPERM')
+                    ) {
+                        const st = await fsp
+                            .lstat(path.join(tree.src, rel))
+                            .catch(() => undefined);
+                        if (st?.isFile()) report(rel, st.size, 'modified');
+                        return;
+                    }
+                    onTruncated?.(mountPath, 'unreadable');
+                    return;
+                }
+                let keep = false;
+                try {
+                    if (
+                        original !== undefined &&
+                        (await sha256Handle(handle)) === original
+                    )
+                        return;
+                    const size = (await handle.stat()).size;
+                    keep =
+                        report(
+                            rel,
+                            size,
+                            original === undefined ? 'created' : 'modified',
+                            kept < maxHandles ? handle : undefined,
+                        ) && kept < maxHandles;
+                    if (keep) kept++;
+                } catch {
+                    onTruncated?.(mountPath, 'unreadable');
+                } finally {
+                    if (!keep) await handle.close().catch(() => {});
+                }
+            };
+            for (const [rel, original] of tree.hashes)
+                await readOne(rel, original);
+            if (visited > MAX_CHANGE_WALK_ENTRIES) {
+                onTruncated?.(tree.dst, 'max_files');
+                continue;
+            }
+            const stack: string[] = [''];
+            walk: while (stack.length > 0) {
+                const relDir = stack.pop()!;
+                const dir = await fsp
+                    .opendir(path.join(tree.src, relDir))
+                    .catch(() => undefined);
+                if (!dir) continue;
+                try {
+                    for await (const dirent of dir) {
+                        if (++visited > MAX_CHANGE_WALK_ENTRIES) {
+                            onTruncated?.(tree.dst, 'max_files');
+                            break walk;
+                        }
+                        const name = dirent.name;
+                        const rel = relDir ? `${relDir}/${name}` : name;
+                        try {
+                            validateEntryPath(rel, 'entry');
+                        } catch {
+                            continue;
+                        }
+                        const st = await fsp
+                            .lstat(path.join(tree.src, rel))
+                            .catch(() => undefined);
+                        if (!st) continue;
+                        if (st.isDirectory()) {
+                            stack.push(rel);
+                            continue;
+                        }
+                        if (!st.isFile()) continue;
+                        if (tree.hashes.has(rel) || tree.declared.has(rel))
+                            continue;
+                        if (kept < maxHandles) await readOne(rel);
+                        else report(rel, st.size, 'created');
+                    }
+                } finally {
+                    await dir.close().catch(() => {});
+                }
+            }
+        }
+    } catch (error) {
+        for (const c of out) await c.handle?.close().catch(() => {});
+        throw error;
+    }
+    return out;
 }

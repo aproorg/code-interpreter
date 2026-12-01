@@ -188,6 +188,26 @@ export function remoteMountsRequiredField(
     return read.length > 0 ? { remote_mounts_required: { read } } : {};
 }
 
+/** Response passthrough for copy-on-write outputs: `remote_mount` survives only
+ * when the request had mounts and the value is well formed; otherwise it is dropped. */
+export function gateRemoteMountFiles<T extends object>(
+    requested: boolean,
+    files: T[],
+): T[] {
+    return files.map(file => {
+        const { remote_mount: raw, ...rest } = file as T & { remote_mount?: unknown };
+        if (
+            requested &&
+            isPlainObject(raw) &&
+            typeof raw.path === 'string' &&
+            (raw.change === 'modified' || raw.change === 'created')
+        ) {
+            return { ...rest, remote_mount: { path: raw.path, change: raw.change } } as T;
+        }
+        return rest as T;
+    });
+}
+
 /* The runner's default SANDBOX_MAX_INPUT_FILES. The service cannot read the
  * runner's setting, so a request must fit this to never be rejected after enqueue. */
 export const RUNNER_MAX_INPUT_FILES = 256;

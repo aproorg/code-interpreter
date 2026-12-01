@@ -112,6 +112,23 @@ components:
           type: string
         path:
           type: string
+        remote_mount:
+          type: object
+          description: >-
+            Present only when the request had `remote_mounts`. This output was
+            copied out of a mount (mounts are copy-on-write; the remote source is
+            never touched): `path` is the absolute sandbox path, `change` is
+            `modified` for a loaded file whose bytes changed and `created` for a
+            new regular file. The caller decides whether to save it back.
+          properties:
+            path:
+              type: string
+            change:
+              type: string
+              enum: [modified, created]
+          required:
+            - path
+            - change
 
     RequestFile:
       type: object

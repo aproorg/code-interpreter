@@ -50,6 +50,7 @@ import {
   REMOTE_MOUNTS_HOOK_DST,
   REMOTE_MOUNTS_NONCE_ENV,
   extractRemoteMountsRequired,
+  findRemoteMountChanges,
   materializeRemoteMounts,
   removeRemoteMounts,
   stubPaths,
@@ -608,6 +609,8 @@ interface FileRef {
   /** Per-file storage session id (where the bytes live). */
   storage_session_id: string;
   modified_from?: { id: string; storage_session_id: string };
+  /** Only on outputs copied out of a remote_mounts tree (copy-on-write). */
+  remote_mount?: { path: string; change: 'modified' | 'created' };
   /**
    * `true` when this ref is an unchanged passthrough of an input the caller
    * already owns (downloaded inputs, inherited `.dirkeep` markers). Surfaced
@@ -628,6 +631,8 @@ interface GeneratedFile {
   id: string;
   name: string;
   path: string;
+  /** Remote-mount outputs only: the verified fd (openMountFile); read from it, never re-open `path`. */
+  handle?: fsp.FileHandle;
 }
 
 interface InputFileInfo {
@@ -1064,6 +1069,13 @@ export class Job {
           controller.signal,
           // ponytail: this op holds one prime slot, so the inner pool gets the rest
           Math.max(1, config.prime_concurrency - 1),
+          (target, type) =>
+            applySandboxPathPermissionsNoFollow(
+              target,
+              this.sandboxIdentity(),
+              type === 'file' ? SANDBOX_FILE_MODE : SANDBOX_DIR_MODE,
+              type,
+            ),
         );
       }));
     }
@@ -1713,7 +1725,7 @@ export class Job {
       identity: this.sandboxIdentity(),
       enableToolCallPipes: this.toolCallPipesEnabled && script === 'run',
       suppressSuccessLogs: this.isSynthetic,
-      ...(this.remoteMountsState ? { readOnlyBinds: this.remoteMountsState.binds } : {}),
+      ...(this.remoteMountsState ? { extraBinds: this.remoteMountsState.binds } : {}),
     });
   }
 
@@ -1837,6 +1849,8 @@ export class Job {
       }
     }
 
+    await this.collectRemoteMountOutputs();
+
     /* Generated files get priority in sessionFiles; fill remaining slots up
      * to max_output_files with inherited refs (unchanged downloaded inputs
      * and unchanged inherited .dirkeep markers). This bounds the response
@@ -1848,6 +1862,55 @@ export class Job {
     }
     for (const ref of this.inheritedRefs.slice(remaining)) {
       this.recordArtifactTruncation('max_files', ref.name);
+    }
+  }
+
+  /** Copy-on-write: modified loaded files and new files under a remote mount become
+   * ordinary outputs (same per-file size limit and output cap) tagged `remote_mount`. */
+  private async collectRemoteMountOutputs(): Promise<void> {
+    const state = this.remoteMountsState;
+    if (!state) return;
+    let changes: Awaited<ReturnType<typeof findRemoteMountChanges>>;
+    try {
+      changes = await findRemoteMountChanges(
+        state,
+        (mountPath, reason) => this.recordArtifactTruncation(reason, mountPath),
+        undefined,
+        config.max_output_files,
+      );
+    } catch (err) {
+      this.log.error({ err }, 'Error scanning remote mount trees');
+      this.recordArtifactTruncation('unreadable', '.');
+      return;
+    }
+    for (const change of changes) {
+      if (change.size > this.runtime.max_file_size) {
+        this.recordArtifactTruncation('size', change.mountPath);
+        await change.handle?.close().catch(() => {});
+        continue;
+      }
+      if (this.generatedFiles.length >= config.max_output_files) {
+        this.recordArtifactTruncation('max_files', change.mountPath);
+        await change.handle?.close().catch(() => {});
+        continue;
+      }
+      if (!change.handle) {
+        this.recordArtifactTruncation('unreadable', change.mountPath);
+        continue;
+      }
+      const id = nanoid();
+      this.sessionFiles.push({
+        id,
+        name: change.name,
+        storage_session_id: this.outputSessionId,
+        remote_mount: { path: change.mountPath, change: change.change },
+      });
+      this.generatedFiles.push({
+        id,
+        name: change.name,
+        path: change.hostPath,
+        handle: change.handle,
+      });
     }
   }
 
@@ -2712,7 +2775,8 @@ export class Job {
 
     let size: number;
     try {
-      const lstat = await fsp.lstat(file.path);
+      /* Remote-mount outputs carry a verified fd: never re-open by name. */
+      const lstat = file.handle ? await file.handle.stat() : await fsp.lstat(file.path);
       if (lstat.isSymbolicLink()) {
         this.log.error({ file: file.name }, 'Refusing to upload a symlink');
         return null;
@@ -2751,7 +2815,8 @@ export class Job {
         'Content-Length': String(size),
       });
       /* See computeFileHash: numeric O_NOFOLLOW is only typed via fsp.open. */
-      uploadHandle = await fsp.open(file.path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      uploadHandle =
+        file.handle ?? (await fsp.open(file.path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW));
       stream = uploadHandle.createReadStream();
       stream.on('error', (error) => {
         this.log.warn({ file: file.name, err: error }, 'Upload file stream error');
@@ -2803,6 +2868,7 @@ export class Job {
     }
 
     let outcome: 'removed' | 'preserved' | 'retained' | 'error' = 'error';
+    for (const f of this.generatedFiles) await f.handle?.close().catch(() => {});
     const remoteMountsState = this.remoteMountsState;
     this.remoteMountsState = undefined;
     if (remoteMountsState) {

@@ -6,6 +6,7 @@ import {
     relabelMountFileError,
     remoteMountsPresent,
     remoteMountsRequiredField,
+    gateRemoteMountFiles,
     validateRemoteMounts,
     withAuthorizedMountFiles,
 } from './remote-mounts';
@@ -250,6 +251,21 @@ describe('helpers', () => {
         expect(remoteMountsRequiredField(true, { read: [] })).toEqual({});
         expect(remoteMountsRequiredField(true, undefined)).toEqual({});
         expect(remoteMountsRequiredField(true, { read: 'x' })).toEqual({});
+    });
+    test('gateRemoteMountFiles keeps a well-formed remote_mount only when requested', () => {
+        const rm = { path: '/mnt/g/a.txt', change: 'created' };
+        const files = [
+            { id: '1', name: 'a.txt', remote_mount: rm },
+            { id: '2', name: 'b.txt', remote_mount: { path: 5, change: 'created' } },
+            { id: '3', name: 'c.txt', remote_mount: { path: '/mnt/g/c', change: 'deleted' } },
+            { id: '4', name: 'd.txt' },
+        ] as never;
+        const on = gateRemoteMountFiles(true, files) as Array<Record<string, unknown>>;
+        expect(on.map(f => f.remote_mount)).toEqual([rm, undefined, undefined, undefined]);
+        expect(on.every((f, i) => i === 0 || !('remote_mount' in f))).toBe(true);
+        const off = gateRemoteMountFiles(false, files) as Array<Record<string, unknown>>;
+        expect(off.some(f => 'remote_mount' in f)).toBe(false);
+        expect(off.map(f => f.id)).toEqual(['1', '2', '3', '4']);
     });
 });
 

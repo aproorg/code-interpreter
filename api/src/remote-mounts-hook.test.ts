@@ -85,6 +85,20 @@ except PermissionError as e:
         );
     });
 
+    test('opening a stub for write raises EACCES and is reported', () => {
+        const r = run(`
+try:
+    open(${JSON.stringify(STUB())}, "w")
+except PermissionError as e:
+    print("ERR", e.errno)
+`);
+        expect(r.stdout.trim()).toBe('ERR 13');
+        expect(
+            extractRemoteMountsRequired([r.stderr], NONCE, new Set([STUB()]))
+                .read,
+        ).toEqual([STUB()]);
+    });
+
     test('the stderr sentinel block lists exactly the stub and round-trips through the parser', () => {
         const r = run(`
 try:

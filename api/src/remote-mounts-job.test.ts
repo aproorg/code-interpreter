@@ -24,7 +24,10 @@ interface JobInternals {
         depth: number,
         input: Map<string, unknown>,
     ) => Promise<unknown>;
-    generatedFiles: Array<{ name: string }>;
+    generatedFiles: Array<{ id: string; name: string; path: string }>;
+    sessionFiles: Array<Record<string, unknown>>;
+    handleSessionFiles: () => Promise<void>;
+    artifactTruncation: { reasons: Record<string, number> } | undefined;
 }
 
 const runtime: Runtime = {
@@ -174,7 +177,7 @@ describe('Job remote mounts', () => {
             const env = opts.envVars as Record<string, string>;
             expect(Object.keys(env).filter(k => k.startsWith('CODEAPI_REMOTE_MOUNTS'))).toEqual([]);
             expect(env.PYTHONPATH).toBe('/opt/x');
-            expect(opts.readOnlyBinds).toBeUndefined();
+            expect(opts.extraBinds).toBeUndefined();
         });
 
         it('with remote_mounts: env, hook path and read-only binds are set', async () => {
@@ -188,10 +191,81 @@ describe('Job remote mounts', () => {
                 expect(env.CODEAPI_REMOTE_MOUNTS).toBe(JSON.stringify(['/mnt/google-drive']));
                 expect(env.CODEAPI_REMOTE_MOUNTS_NONCE).toBe(internals.remoteMountsNonce);
                 expect(env.PYTHONPATH).toBe('/mnt/.codeapi-hook');
-                expect(opts.readOnlyBinds).toEqual(state.binds);
+                expect(opts.extraBinds).toEqual(state.binds);
             } finally {
                 await job.cleanup();
             }
+        });
+    });
+
+    describe('copy-on-write outputs', () => {
+        const build = async (job: Job): Promise<string> => {
+            const internals = job as unknown as JobInternals;
+            const state = await materializeRemoteMounts(mounts, async () => new Response('x'), 1000);
+            internals.remoteMountsState = state;
+            internals.submissionDir = workspace;
+            return state.binds.find(b => b.dst === '/mnt/google-drive')!.src;
+        };
+
+        it('reports exactly the modified and the created file with remote_mount, basename and shared ids', async () => {
+            const job = makeJob(mounts);
+            const internals = job as unknown as JobInternals;
+            const src = await build(job);
+            fs.writeFileSync(path.join(src, 'Testing/data.csv'), 'changed');
+            fs.writeFileSync(path.join(src, 'Testing/new.txt'), 'n');
+            await fsp.writeFile(path.join(workspace, 'out.txt'), 'generated');
+            await internals.handleSessionFiles();
+            const withMount = internals.sessionFiles.filter(f => f.remote_mount);
+            expect(withMount.map(f => [f.name, f.remote_mount, f.storage_session_id]).sort()).toEqual([
+                ['data.csv', { path: '/mnt/google-drive/Testing/data.csv', change: 'modified' }, 'rm-test'],
+                ['new.txt', { path: '/mnt/google-drive/Testing/new.txt', change: 'created' }, 'rm-test'],
+            ]);
+            expect(internals.sessionFiles.find(f => f.name === 'out.txt')!.remote_mount).toBeUndefined();
+            expect(internals.generatedFiles.map(f => f.id).sort()).toEqual(
+                internals.sessionFiles.map(f => f.id as string).sort(),
+            );
+            await job.cleanup();
+        });
+
+        it('shares the max output files cap with /mnt/data outputs and records truncation', async () => {
+            const { config } = await import('./config');
+            const job = makeJob(mounts);
+            const internals = job as unknown as JobInternals;
+            const src = await build(job);
+            const saved = config.max_output_files;
+            config.max_output_files = 2;
+            try {
+                await fsp.writeFile(path.join(workspace, 'out.txt'), 'generated');
+                fs.writeFileSync(path.join(src, 'a.txt'), '1');
+                fs.writeFileSync(path.join(src, 'b.txt'), '2');
+                await internals.handleSessionFiles();
+                expect(internals.generatedFiles).toHaveLength(2);
+                expect(internals.artifactTruncation?.reasons.max_files).toBeGreaterThan(0);
+            } finally {
+                config.max_output_files = saved;
+                await job.cleanup();
+            }
+        });
+
+        it('rejects a mount file over the per-file size limit', async () => {
+            const job = makeJob(mounts);
+            const internals = job as unknown as JobInternals;
+            const src = await build(job);
+            fs.writeFileSync(path.join(src, 'big.txt'), Buffer.alloc(runtime.max_file_size + 1));
+            await internals.handleSessionFiles();
+            expect(internals.generatedFiles).toHaveLength(0);
+            expect(internals.artifactTruncation?.reasons.size).toBe(1);
+            await job.cleanup();
+        });
+
+        it('without remote_mounts no entry carries remote_mount', async () => {
+            const job = makeJob();
+            const internals = job as unknown as JobInternals;
+            internals.submissionDir = workspace;
+            await fsp.writeFile(path.join(workspace, 'out.txt'), 'generated');
+            await internals.handleSessionFiles();
+            expect(internals.sessionFiles).toHaveLength(1);
+            expect('remote_mount' in internals.sessionFiles[0]).toBe(false);
         });
     });
 });

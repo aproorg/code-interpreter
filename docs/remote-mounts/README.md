@@ -1,4 +1,4 @@
-# Remote mounts (read-only folders from a caller's remote source)
+# Remote mounts (copy-on-write folders from a caller's remote source)
 
 Status: feature, opt-in per request. Callers that never send `remote_mounts` (LibreChat today) see **no change at all**:
 same payload to the runner, same nsjail arguments, same response keys.
@@ -31,7 +31,8 @@ approvals, uploads the approved bytes through the normal `/upload` path, and ref
 
 - `entries` describe the tree. Parent directories of any entry are implied.
 - A `file` entry **with** `file` (a `RequestFile`, same schema, validation and authorization as top-level `files[]`)
-  is _loaded_: its bytes appear at the path, read-only.
+  is _loaded_: its bytes appear at the path. Mounts are **copy-on-write**: code may modify loaded files and create new
+  files and directories, but the remote source is never touched (see "Changes come back as outputs").
 - A `file` entry **without** `file` is a _stub_: it is listed (name visible to `ls`/`os.listdir`), but reading it fails
   with `EACCES`. Python code gets a clear error, and the response reports the stub so the caller can load it and run again.
 
@@ -40,6 +41,22 @@ Response (only when the request had `remote_mounts`, and only when non-empty):
 ```json
 "remote_mounts_required": { "read": ["/mnt/google-drive/Testing/Tilboð.docx"] }
 ```
+
+Changes come back as outputs (only when the request had `remote_mounts`): after the run, on success or non-zero exit, the
+runner compares the sha256 of each loaded file with its value at materialize time and walks the tree for new regular
+files. Each changed or new file is uploaded as an ordinary output object (same upload path, same per-file size limit
+and the same `max_output_files` cap, shared with `/mnt/data` outputs) and listed in `files[]` with the basename as
+`name` plus:
+
+```json
+"remote_mount": { "path": "/mnt/google-drive/Testing/x.xlsx", "change": "modified" }
+```
+
+`change` is `modified` or `created`. Deleted files, symlinks, special files and directories are ignored (lstat, never
+followed); file content is never read by name: each file is opened once (`O_NOFOLLOW|O_NONBLOCK`, must be regular,
+`/proc/self/fd` must resolve under the tree's real root, else the parent-directory check off Linux) and hashed and
+uploaded from that same fd, so a jail process that outlives the run cannot redirect the read; unchanged loaded files and stubs are never uploaded; names failing the entry-path rules are ignored. Requests
+without `remote_mounts` never get this key (the service strips it). Saving back to the remote source is the caller's job.
 
 ## Rules (all enforced server-side; the runner re-checks)
 
@@ -61,11 +78,16 @@ Response (only when the request had `remote_mounts`, and only when non-empty):
 
 - Per execution, the runner builds each mount tree in a fresh runner-owned directory **outside** the session
   workspace (so it is never collected as output, never checkpointed, and cleaned up after the job):
-  directories `0555`, loaded files `0444`, stubs empty with mode `0000`; all owned by the runner, never the sandbox
-  user; created with no-follow / exclusive semantics, no symlinks.
+  created with no-follow / exclusive semantics, no symlinks. Directories (`0700`) and loaded files (`0600`) are then
+  handed to the sandbox user exactly like `/mnt/data` entries (same chown helper, per-job uid); stubs stay empty,
+  mode `0000`, owned by the runner. Only the hook directory is sealed `0555`.
 - Loaded bytes are fetched exactly like other input refs (file-server / egress gateway, or the pushed input cache on
   `lambda-microvm`), with the same size limits.
-- Each tree is bind-mounted **read-only** (`nodev`, `nosuid`, `noexec`) into the jail at its `path`.
+- Each tree is bind-mounted **read-write** (`nodev`, `nosuid`, `noexec`) into the jail at its `path`.
+- Disk bound: trees live under the runner's temp dir, which is the same size-limited tmpfs (`size=1g` on `/tmp`,
+  `entrypoint.sh`) that holds the per-job `/mnt/data` workspaces (`/tmp/sandbox`), so writes into a mount count against
+  the same filesystem limit as `/mnt/data`; `rlimit_fsize` bounds each file. The post-run walk is bounded (20000
+  entries, one budget shared by all trees of the job) and only files up to `max_file_size` are uploaded; larger ones are reported in `artifact_truncation`.
 - Mount fetches use the job's abort signal and the prime concurrency setting; a failed or aborted job leaves no tree.
   On startup the runner removes leftover `codeapi-remote-mounts-*` trees in the temp dir.
 - Python: when the request has `remote_mounts`, a runner-owned read-only `sitecustomize` directory is added to
@@ -80,7 +102,8 @@ Response (only when the request had `remote_mounts`, and only when non-empty):
 
 - No credentials, tokens or network paths enter the sandbox. Bytes only come from objects the caller uploaded and
   is authorized to read.
-- Mounts are read-only; writes go to `/mnt/data` as before. Saving back to the remote source is the caller's job.
+- Mounts are copy-on-write scratch; the remote source is never written by the sandbox. Stubs stay unreadable and
+  unwritable (opening one for write raises `EACCES` and is reported like a read).
 - A forged or tampered report can only name stubs the caller itself declared; the caller re-checks its own approvals
   before loading anything.
 

@@ -6,7 +6,10 @@ import {
     MAX_REMOTE_MOUNTS_REPORTED,
     RemoteMountsError,
     extractRemoteMountsRequired,
+    fdInsideRoot,
+    findRemoteMountChanges,
     materializeRemoteMounts,
+    openMountFile,
     removeRemoteMounts,
     stubPaths,
     sweepRemoteMountTrees,
@@ -246,15 +249,15 @@ describe('materializeRemoteMounts', () => {
     const fetchBytes = async (): Promise<Response> =>
         new Response('a,b\n1,2\n');
 
-    test('builds dirs 0555, loaded 0444, stubs empty 0000, no symlinks', async () => {
+    test('builds writable dirs 0700, loaded 0600, stubs empty 0000, no symlinks', async () => {
         const m = await materializeRemoteMounts(tree, fetchBytes, 1000);
         roots.push(m.root);
         const bind = m.binds.find(b => b.dst === '/mnt/google-drive')!;
         const stat = (rel: string) => fs.lstatSync(path.join(bind.src, rel));
-        expect(stat('Testing').mode & 0o777).toBe(0o555);
-        expect(stat('a/b').mode & 0o777).toBe(0o555);
-        expect(fs.lstatSync(bind.src).mode & 0o777).toBe(0o555);
-        expect(stat('Testing/data.csv').mode & 0o777).toBe(0o444);
+        expect(stat('Testing').mode & 0o777).toBe(0o700);
+        expect(stat('a/b').mode & 0o777).toBe(0o700);
+        expect(fs.lstatSync(bind.src).mode & 0o777).toBe(0o700);
+        expect(stat('Testing/data.csv').mode & 0o777).toBe(0o600);
         expect(
             fs.readFileSync(path.join(bind.src, 'Testing/data.csv'), 'utf8'),
         ).toBe('a,b\n1,2\n');
@@ -279,12 +282,18 @@ describe('materializeRemoteMounts', () => {
     });
 
     const leftovers = (): string[] =>
-        fs.readdirSync(os.tmpdir()).filter(n => n.startsWith('codeapi-remote-mounts-'));
+        fs
+            .readdirSync(os.tmpdir())
+            .filter(n => n.startsWith('codeapi-remote-mounts-'));
 
     test('a file over the size limit fails and leaves nothing behind', async () => {
         const before = leftovers();
         await expect(
-            materializeRemoteMounts(tree, async () => new Response('x'.repeat(50)), 10),
+            materializeRemoteMounts(
+                tree,
+                async () => new Response('x'.repeat(50)),
+                10,
+            ),
         ).rejects.toThrow(/exceeds/);
         expect(leftovers()).toEqual(before);
     });
@@ -297,7 +306,11 @@ describe('materializeRemoteMounts', () => {
                 path: '/mnt/google-drive',
                 entries: [
                     { path: 'stub.docx', type: 'file' },
-                    ...[1, 2, 3, 4, 5].map(i => ({ path: `f${i}.csv`, type: 'file' as const, file })),
+                    ...[1, 2, 3, 4, 5].map(i => ({
+                        path: `f${i}.csv`,
+                        type: 'file' as const,
+                        file,
+                    })),
                 ],
             },
         ];
@@ -358,16 +371,16 @@ describe('renderJobConfigOverlay with remote mounts', () => {
         );
     });
 
-    test('with binds: read-only nodev/nosuid/noexec mounts at the mount paths', () => {
+    test('with binds: nodev/nosuid/noexec mounts, rw only where asked', () => {
         const out = renderJobConfigOverlay('/w/dir', [
-            { src: '/t/m0', dst: '/mnt/google-drive' },
+            { src: '/t/m0', dst: '/mnt/google-drive', rw: true },
             { src: '/t/hook', dst: '/mnt/.codeapi-hook' },
         ]);
         expect(out).toContain(
             '    dst: "/mnt/data"\n    is_bind: true\n    rw: true',
         );
         expect(out).toContain(
-            'mount {\n    src: "/t/m0"\n    dst: "/mnt/google-drive"\n    is_bind: true\n    rw: false\n    noexec: true\n    nosuid: true\n    nodev: true\n}',
+            'mount {\n    src: "/t/m0"\n    dst: "/mnt/google-drive"\n    is_bind: true\n    rw: true\n    noexec: true\n    nosuid: true\n    nodev: true\n}',
         );
         expect(out).toContain(
             '    src: "/t/hook"\n    dst: "/mnt/.codeapi-hook"\n    is_bind: true\n    rw: false',
@@ -404,7 +417,15 @@ describe('materializeRemoteMounts abort, concurrency and body draining', () => {
         controller.abort(new Error('job aborted'));
         let fetched = 0;
         await expect(
-            materializeRemoteMounts(many(3), async () => { fetched++; return new Response('x'); }, 100, controller.signal),
+            materializeRemoteMounts(
+                many(3),
+                async () => {
+                    fetched++;
+                    return new Response('x');
+                },
+                100,
+                controller.signal,
+            ),
         ).rejects.toThrow('job aborted');
         expect(fetched).toBe(0);
         expect(fs.readdirSync(tmp)).toEqual([]);
@@ -416,9 +437,17 @@ describe('materializeRemoteMounts abort, concurrency and body draining', () => {
         const hang = (_f: unknown, signal?: AbortSignal): Promise<Response> =>
             new Promise((_resolve, reject) => {
                 started++;
-                signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+                signal?.addEventListener('abort', () => reject(signal.reason), {
+                    once: true,
+                });
             });
-        const run = materializeRemoteMounts(many(6), hang, 100, controller.signal, 3);
+        const run = materializeRemoteMounts(
+            many(6),
+            hang,
+            100,
+            controller.signal,
+            3,
+        );
         await new Promise(r => setTimeout(r, 20));
         const t0 = performance.now();
         controller.abort(new Error('job aborted'));
@@ -438,20 +467,31 @@ describe('materializeRemoteMounts abort, concurrency and body draining', () => {
             inFlight--;
             return new Response('x');
         };
-        const m = await materializeRemoteMounts(many(8), fetchSlow, 100, undefined, 3);
+        const m = await materializeRemoteMounts(
+            many(8),
+            fetchSlow,
+            100,
+            undefined,
+            3,
+        );
         await removeRemoteMounts(m.root);
         expect(peak).toBe(3);
     });
 
     test('a failing file aborts its siblings', async () => {
         const seen: Array<AbortSignal | undefined> = [];
-        const fetchObject = async (f: { id: string }, signal?: AbortSignal): Promise<Response> => {
+        const fetchObject = async (
+            f: { id: string },
+            signal?: AbortSignal,
+        ): Promise<Response> => {
             seen.push(signal);
             if (f.id === 'id0') throw new Error('boom');
             await new Promise(r => setTimeout(r, 50));
             return new Response('x');
         };
-        await expect(materializeRemoteMounts(many(3), fetchObject, 100, undefined, 3)).rejects.toThrow('boom');
+        await expect(
+            materializeRemoteMounts(many(3), fetchObject, 100, undefined, 3),
+        ).rejects.toThrow('boom');
         expect(seen.every(sig => sig?.aborted)).toBe(true);
         expect(fs.readdirSync(tmp)).toEqual([]);
     });
@@ -459,11 +499,19 @@ describe('materializeRemoteMounts abort, concurrency and body draining', () => {
     test('a file that fails to write cancels its response body', async () => {
         let cancelled = false;
         const body = new ReadableStream<Uint8Array>({
-            pull(c) { c.enqueue(new Uint8Array(50)); },
-            cancel() { cancelled = true; },
+            pull(c) {
+                c.enqueue(new Uint8Array(50));
+            },
+            cancel() {
+                cancelled = true;
+            },
         });
         await expect(
-            materializeRemoteMounts(many(1), async () => new Response(body), 10),
+            materializeRemoteMounts(
+                many(1),
+                async () => new Response(body),
+                10,
+            ),
         ).rejects.toThrow(/exceeds/);
         expect(cancelled).toBe(true);
     });
@@ -475,14 +523,338 @@ describe('sweepRemoteMountTrees', () => {
         try {
             const stale = path.join(dir, 'codeapi-remote-mounts-abc');
             fs.mkdirSync(path.join(stale, 'm0', 'sub'), { recursive: true });
-            fs.writeFileSync(path.join(stale, 'm0', 'sub', 'f'), 'x', { mode: 0o444 });
-            for (const d of [path.join(stale, 'm0', 'sub'), path.join(stale, 'm0'), stale]) fs.chmodSync(d, 0o555);
+            fs.writeFileSync(path.join(stale, 'm0', 'sub', 'f'), 'x', {
+                mode: 0o444,
+            });
+            for (const d of [
+                path.join(stale, 'm0', 'sub'),
+                path.join(stale, 'm0'),
+                stale,
+            ])
+                fs.chmodSync(d, 0o555);
             fs.mkdirSync(path.join(dir, 'unrelated'));
             expect(await sweepRemoteMountTrees(dir)).toBe(1);
             expect(fs.readdirSync(dir)).toEqual(['unrelated']);
-            expect(await sweepRemoteMountTrees(path.join(dir, 'missing'))).toBe(0);
+            expect(await sweepRemoteMountTrees(path.join(dir, 'missing'))).toBe(
+                0,
+            );
         } finally {
             fs.rmSync(dir, { recursive: true, force: true });
         }
+    });
+});
+
+describe('findRemoteMountChanges (copy-on-write outputs)', () => {
+    const roots: string[] = [];
+    afterEach(async () => {
+        for (const r of roots.splice(0)) await removeRemoteMounts(r);
+    });
+    const cow: RemoteMount[] = [
+        {
+            path: '/mnt/google-drive',
+            entries: [
+                { path: 'T/a.csv', type: 'file', file },
+                { path: 'T/b.csv', type: 'file', file },
+                { path: 'T/stub.docx', type: 'file' },
+            ],
+        },
+    ];
+    const build = async () => {
+        const m = await materializeRemoteMounts(
+            cow,
+            async () => new Response('one\n'),
+            1000,
+        );
+        roots.push(m.root);
+        return {
+            m,
+            dir: m.binds.find(b => b.dst === '/mnt/google-drive')!.src,
+        };
+    };
+
+    test('reports exactly the modified loaded file and the new file', async () => {
+        const { m, dir } = await build();
+        fs.writeFileSync(path.join(dir, 'T/a.csv'), 'two\n');
+        fs.mkdirSync(path.join(dir, 'N/deep'), { recursive: true });
+        fs.writeFileSync(path.join(dir, 'N/deep/new.txt'), 'x');
+        const changes = await findRemoteMountChanges(m);
+        expect(changes.map(c => [c.mountPath, c.change]).sort()).toEqual([
+            ['/mnt/google-drive/N/deep/new.txt', 'created'],
+            ['/mnt/google-drive/T/a.csv', 'modified'],
+        ]);
+        expect(changes.find(c => c.change === 'created')!.hostPath).toBe(
+            path.join(dir, 'N/deep/new.txt'),
+        );
+    });
+
+    test('rewriting identical bytes, deleting, and stubs report nothing', async () => {
+        const { m, dir } = await build();
+        fs.writeFileSync(path.join(dir, 'T/a.csv'), 'one\n');
+        fs.rmSync(path.join(dir, 'T/b.csv'));
+        fs.chmodSync(path.join(dir, 'T/stub.docx'), 0o600);
+        fs.writeFileSync(path.join(dir, 'T/stub.docx'), 'planted');
+        expect(await findRemoteMountChanges(m)).toEqual([]);
+    });
+
+    test('symlinks (file or dir) are ignored and never followed', async () => {
+        const { m, dir } = await build();
+        const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'rm-out-'));
+        try {
+            fs.writeFileSync(path.join(outside, 'secret.txt'), 's');
+            fs.symlinkSync(
+                path.join(outside, 'secret.txt'),
+                path.join(dir, 'link.txt'),
+            );
+            fs.symlinkSync(outside, path.join(dir, 'linkdir'));
+            fs.rmSync(path.join(dir, 'T/a.csv'));
+            fs.symlinkSync(
+                path.join(outside, 'secret.txt'),
+                path.join(dir, 'T/a.csv'),
+            );
+            expect(await findRemoteMountChanges(m)).toEqual([]);
+        } finally {
+            fs.rmSync(outside, { recursive: true, force: true });
+        }
+    });
+
+    test('names failing the path rules are ignored', async () => {
+        const { m, dir } = await build();
+        fs.writeFileSync(path.join(dir, 'bad\nname.txt'), 'x');
+        fs.writeFileSync(path.join(dir, 'ok.txt'), 'x');
+        const changes = await findRemoteMountChanges(m);
+        expect(changes.map(c => c.mountPath)).toEqual([
+            '/mnt/google-drive/ok.txt',
+        ]);
+    });
+
+    test('a modified loaded file is found even when the walk hits the cap, and the cap is recorded', async () => {
+        const { m, dir } = await build();
+        fs.writeFileSync(path.join(dir, 'T/a.csv'), 'two\n');
+        fs.mkdirSync(path.join(dir, 'Z'));
+        for (let i = 0; i <= 20000; i++)
+            fs.writeFileSync(path.join(dir, 'Z', `f${i}`), '');
+        const truncated: string[] = [];
+        const changes = await findRemoteMountChanges(m, p => truncated.push(p));
+        expect(
+            changes
+                .filter(c => c.mountPath.endsWith('T/a.csv'))
+                .map(c => c.change),
+        ).toEqual(['modified']);
+        expect(truncated).toEqual(['/mnt/google-drive']);
+    });
+
+    test('a flood of empty directories records the cap', async () => {
+        const { m, dir } = await build();
+        for (let i = 0; i <= 20000; i++) fs.mkdirSync(path.join(dir, `d${i}`));
+        const truncated: string[] = [];
+        await findRemoteMountChanges(m, p => truncated.push(p));
+        expect(truncated).toEqual(['/mnt/google-drive']);
+    });
+
+    test('a loaded file that cannot be hashed after the run counts as modified', async () => {
+        const { m, dir } = await build();
+        fs.chmodSync(path.join(dir, 'T/a.csv'), 0o000);
+        const changes = await findRemoteMountChanges(m);
+        expect(changes.map(c => [c.mountPath, c.change])).toEqual([
+            ['/mnt/google-drive/T/a.csv', 'modified'],
+        ]);
+    });
+
+    test('a path is reported at most once', async () => {
+        const { m, dir } = await build();
+        fs.writeFileSync(path.join(dir, 'T/a.csv'), 'two\n');
+        fs.writeFileSync(path.join(dir, 'new.txt'), 'x');
+        const paths = (await findRemoteMountChanges(m)).map(c => c.mountPath);
+        expect(new Set(paths).size).toBe(paths.length);
+    });
+
+    test('a loaded file under a directory swapped for a symlink is never read or reported', async () => {
+        const { m, dir } = await build();
+        const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'rm-out-'));
+        try {
+            fs.writeFileSync(path.join(outside, 'a.csv'), 'host secret\n');
+            fs.writeFileSync(path.join(outside, 'planted.txt'), 'x');
+            fs.rmSync(path.join(dir, 'T'), { recursive: true });
+            fs.symlinkSync(outside, path.join(dir, 'T'));
+            const seen: Array<[string, string?]> = [];
+            expect(
+                await findRemoteMountChanges(m, (p, r) => seen.push([p, r])),
+            ).toEqual([]);
+            expect(seen.every(([, r]) => r === 'unreadable')).toBe(true);
+            expect(seen.length).toBeGreaterThan(0);
+        } finally {
+            fs.rmSync(outside, { recursive: true, force: true });
+        }
+    });
+
+    test('the walk does not descend into a symlinked directory holding new files', async () => {
+        const { m, dir } = await build();
+        const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'rm-out-'));
+        try {
+            fs.writeFileSync(path.join(outside, 'leak.txt'), 'x');
+            fs.symlinkSync(outside, path.join(dir, 'N'));
+            expect(await findRemoteMountChanges(m)).toEqual([]);
+        } finally {
+            fs.rmSync(outside, { recursive: true, force: true });
+        }
+    });
+
+    test('a loaded path replaced by a symlink or special file is skipped and recorded unreadable', async () => {
+        const { m, dir } = await build();
+        const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'rm-out-'));
+        try {
+            fs.writeFileSync(path.join(outside, 'secret.txt'), 's');
+            fs.rmSync(path.join(dir, 'T/a.csv'));
+            fs.symlinkSync(
+                path.join(outside, 'secret.txt'),
+                path.join(dir, 'T/a.csv'),
+            );
+            fs.rmSync(path.join(dir, 'T/b.csv'));
+            require('child_process').execFileSync('mkfifo', [
+                path.join(dir, 'T/b.csv'),
+            ]);
+            const seen: Array<[string, string?]> = [];
+            expect(
+                await findRemoteMountChanges(m, (p, r) => seen.push([p, r])),
+            ).toEqual([]);
+            expect(seen.sort()).toEqual([
+                ['/mnt/google-drive/T/a.csv', 'unreadable'],
+                ['/mnt/google-drive/T/b.csv', 'unreadable'],
+            ]);
+        } finally {
+            fs.rmSync(outside, { recursive: true, force: true });
+        }
+    });
+
+    test('hashing is not size-capped: an unchanged large file is not reported, a modified one is with its size', async () => {
+        const { m, dir } = await build();
+        expect(await findRemoteMountChanges(m)).toEqual([]);
+        fs.writeFileSync(path.join(dir, 'T/a.csv'), 'x'.repeat(5000));
+        const changes = await findRemoteMountChanges(m);
+        expect(changes.map(c => [c.mountPath, c.size])).toEqual([
+            ['/mnt/google-drive/T/a.csv', 5000],
+        ]);
+    });
+});
+
+describe('mount content reads go through one verified fd', () => {
+    const roots: string[] = [];
+    afterEach(async () => {
+        for (const r of roots.splice(0)) await removeRemoteMounts(r);
+    });
+    const build = async (
+        specs: RemoteMount[] = [
+            {
+                path: '/mnt/google-drive',
+                entries: [{ path: 'T/a.csv', type: 'file', file }],
+            },
+        ],
+    ) => {
+        const m = await materializeRemoteMounts(
+            specs,
+            async () => new Response('one\n'),
+            1000,
+        );
+        roots.push(m.root);
+        return m;
+    };
+
+    test('fdInsideRoot compares the resolved path with the root as a directory prefix', () => {
+        expect(fdInsideRoot(3, '/t/m0', () => '/t/m0/T/a.csv')).toBe(true);
+        expect(fdInsideRoot(3, '/t/m0', () => '/t/m0evil/a.csv')).toBe(false);
+        expect(fdInsideRoot(3, '/t/m0', () => '/etc/passwd')).toBe(false);
+        expect(fdInsideRoot(3, '/t/m0', () => undefined)).toBeUndefined();
+    });
+
+    test('openMountFile rejects an fd that resolves outside the tree and accepts one inside', async () => {
+        const m = await build();
+        const tree = m.trees[0];
+        await expect(
+            openMountFile(tree, 'T/a.csv', () => '/somewhere/else/a.csv'),
+        ).rejects.toThrow();
+        const h = await openMountFile(
+            tree,
+            'T/a.csv',
+            () => `${tree.realSrc}/T/a.csv`,
+        );
+        expect(await h.readFile('utf8')).toBe('one\n');
+        await h.close();
+    });
+
+    test('without /proc it falls back to the parents-are-real-dirs check', async () => {
+        const m = await build();
+        const tree = m.trees[0];
+        const h = await openMountFile(tree, 'T/a.csv', () => undefined);
+        await h.close();
+        const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'rm-out-'));
+        try {
+            fs.writeFileSync(path.join(outside, 'a.csv'), 'secret');
+            fs.rmSync(path.join(tree.src, 'T'), { recursive: true });
+            fs.symlinkSync(outside, path.join(tree.src, 'T'));
+            await expect(
+                openMountFile(tree, 'T/a.csv', () => undefined),
+            ).rejects.toThrow();
+        } finally {
+            fs.rmSync(outside, { recursive: true, force: true });
+        }
+    });
+
+    test('a FIFO at a loaded path does not hang the open and is rejected', async () => {
+        const m = await build();
+        const tree = m.trees[0];
+        fs.rmSync(path.join(tree.src, 'T/a.csv'));
+        require('child_process').execFileSync('mkfifo', [
+            path.join(tree.src, 'T/a.csv'),
+        ]);
+        const started = Date.now();
+        await expect(
+            openMountFile(tree, 'T/a.csv', () => `${tree.realSrc}/T/a.csv`),
+        ).rejects.toThrow();
+        expect(Date.now() - started).toBeLessThan(2000);
+    });
+
+    test('findRemoteMountChanges never hashes or hands out a file whose fd resolves outside the tree', async () => {
+        const m = await build();
+        const dir = m.trees[0].src;
+        fs.writeFileSync(path.join(dir, 'T/a.csv'), 'two\n');
+        fs.writeFileSync(path.join(dir, 'new.txt'), 'x');
+        const seen: Array<[string, string?]> = [];
+        const changes = await findRemoteMountChanges(
+            m,
+            (p, r) => seen.push([p, r]),
+            () => '/somewhere/else',
+            4,
+        );
+        expect(changes).toEqual([]);
+        expect(seen.sort()).toEqual([
+            ['/mnt/google-drive/T/a.csv', 'unreadable'],
+            ['/mnt/google-drive/new.txt', 'unreadable'],
+        ]);
+    });
+
+    test('changes carry the verified handle the upload reads from', async () => {
+        const m = await build();
+        fs.writeFileSync(path.join(m.trees[0].src, 'T/a.csv'), 'two\n');
+        const changes = await findRemoteMountChanges(
+            m,
+            undefined,
+            undefined,
+            4,
+        );
+        expect(await changes[0].handle!.readFile('utf8')).toBe('two\n');
+        await changes[0].handle!.close();
+    });
+
+    test('the walk cap is one budget across all trees of the job', async () => {
+        const m = await build([
+            { path: '/mnt/a', entries: [] },
+            { path: '/mnt/b', entries: [] },
+        ]);
+        for (const t of m.trees)
+            for (let i = 0; i < 12000; i++)
+                fs.mkdirSync(path.join(t.src, `d${i}`));
+        const truncated: string[] = [];
+        await findRemoteMountChanges(m, p => truncated.push(p));
+        expect(truncated).toEqual(['/mnt/b']);
     });
 });

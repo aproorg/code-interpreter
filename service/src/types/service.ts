@@ -46,6 +46,8 @@ export type FileRef = {
    * inputs distinctly from generated outputs and skip post-processing.
    */
   inherited?: true;
+  /** Only when the request had `remote_mounts`: output copied out of a mount (copy-on-write). */
+  remote_mount?: { path: string; change: 'modified' | 'created' };
 };
 
 /**
