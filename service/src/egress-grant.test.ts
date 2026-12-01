@@ -249,6 +249,54 @@ describe('egress encrypted grants and handles', () => {
     });
   });
 
+  test('scopes and masks loaded remote-mount refs like files[] refs', () => {
+    const payload: t.PayloadBody = {
+      language: 'python',
+      version: '3.14.4',
+      session_id: 'sess_output',
+      files: [{ name: 'main.py', content: 'print(1)' }],
+      remote_mounts: [{
+        path: '/mnt/google-drive',
+        entries: [
+          { path: 'a.csv', type: 'file', file: { id: 'mount_file', storage_session_id: 'mount_sess', name: 'a.csv' } },
+          { path: 'stub.docx', type: 'file', size: 3 },
+        ],
+      }],
+    };
+    const prepared = prepareSandboxEgress({ payload, grantId: GRANT_ID, claims: claims(), secret: SECRET });
+
+    expect(JSON.stringify(prepared.payload)).not.toContain('mount_file');
+    expect(JSON.stringify(prepared.payload)).not.toContain('mount_sess');
+    const masked = prepared.payload.remote_mounts![0].entries[0].file!;
+    expect(masked.name).toBe('a.csv');
+    expect(openEgressHandle(masked.id, SECRET, 150)).toMatchObject({
+      typ: 'object',
+      object_id: 'mount_file',
+      session_id: 'mount_sess',
+    });
+    expect(openEgressHandle(masked.storage_session_id, SECRET, 150)).toMatchObject({
+      typ: 'session',
+      dir: 'read',
+      session_id: 'mount_sess',
+    });
+    expect(prepared.payload.remote_mounts![0].entries[1]).toEqual({ path: 'stub.docx', type: 'file', size: 3 });
+    expect(prepared.executionManifestClaims.read_sessions).toContain(
+      (prepared.executionManifestClaims.input_files ?? []).find(f => f.name === 'a.csv')!.session_id,
+    );
+    expect(prepared.executionManifestClaims.input_files).toHaveLength(1);
+  });
+
+  test('without remote_mounts the masked payload has no remote_mounts key', () => {
+    const payload: t.PayloadBody = {
+      language: 'python',
+      version: '3.14.4',
+      session_id: 'sess_output',
+      files: [{ id: 'file_123', storage_session_id: 'sess_input', name: 'inputs/data.csv' }],
+    };
+    const prepared = prepareSandboxEgress({ payload, grantId: GRANT_ID, claims: claims(), secret: SECRET });
+    expect('remote_mounts' in prepared.payload).toBe(false);
+  });
+
   test('uses a short per-dispatch sandbox session id for workspace isolation', () => {
     const longOutputSessionId = `sess_${'x'.repeat(180)}`;
     const longClaims = claims({ output_session_id: longOutputSessionId });

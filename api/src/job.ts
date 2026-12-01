@@ -45,6 +45,19 @@ import {
 } from './validation';
 import { fetchCachedHttpInput } from './http-input-cache';
 import { cachedInputResponse, inputCacheKey, openCachedInput } from './session-inputs';
+import {
+  REMOTE_MOUNTS_ENV,
+  REMOTE_MOUNTS_HOOK_DST,
+  REMOTE_MOUNTS_NONCE_ENV,
+  extractRemoteMountsRequired,
+  findRemoteMountChanges,
+  materializeRemoteMounts,
+  removeRemoteMounts,
+  stubPaths,
+  type MaterializedRemoteMounts,
+  type RemoteMount,
+  type RemoteMountFile,
+} from './remote-mounts';
 
 export {
   DIRKEEP,
@@ -596,6 +609,8 @@ interface FileRef {
   /** Per-file storage session id (where the bytes live). */
   storage_session_id: string;
   modified_from?: { id: string; storage_session_id: string };
+  /** Only on outputs copied out of a remote_mounts tree (copy-on-write). */
+  remote_mount?: { path: string; change: 'modified' | 'created' };
   /**
    * `true` when this ref is an unchanged passthrough of an input the caller
    * already owns (downloaded inputs, inherited `.dirkeep` markers). Surfaced
@@ -616,6 +631,8 @@ interface GeneratedFile {
   id: string;
   name: string;
   path: string;
+  /** Remote-mount outputs only: the verified fd (openMountFile); read from it, never re-open `path`. */
+  handle?: fsp.FileHandle;
 }
 
 interface InputFileInfo {
@@ -663,6 +680,8 @@ interface ExecuteResult {
   deleted_files?: string[];
   artifact_delivery?: ArtifactDeliveryFailure;
   artifact_truncation?: ArtifactTruncation;
+  /** Stubs of this request's remote_mounts that sandboxed Python tried to read. */
+  remote_mounts_required?: { read: string[] };
 }
 
 export type ArtifactTruncationReason = 'max_files' | 'depth' | 'size' | 'path' | 'unreadable';
@@ -732,6 +751,11 @@ export class Job {
   private inputDestinations = new Map<string, TFile>();
   private entryPointName: string | undefined;
   private chmoddedDirs = new Set<string>();
+  /* remote_mounts (opt-in): declared trees, the runner-owned dir they are built
+   * in (outside the workspace), and the per-job nonce of the stderr report. */
+  private readonly remoteMounts: RemoteMount[] | undefined;
+  private readonly remoteMountsNonce: string;
+  private remoteMountsState: MaterializedRemoteMounts | undefined;
   /* Persistent session workspace (stateful mode). When set, the job reuses
    * one long-lived workspace + pinned UID across calls instead of a fresh
    * per-job workspace; undefined = legacy fresh-per-job path (unchanged). */
@@ -756,7 +780,11 @@ export class Job {
     is_synthetic?: boolean;
     /* Injected when this VM is bound to a stateful runtime session. */
     session?: SessionWorkspace | null;
+    remote_mounts?: RemoteMount[];
   }) {
+    this.remoteMounts = opts.remote_mounts;
+    /* Only requests with mounts pay for (or carry) a nonce. */
+    this.remoteMountsNonce = opts.remote_mounts ? crypto.randomBytes(16).toString('hex') : '';
     this.session = opts.session ?? undefined;
     this.uuid = opts.session_id ?? nanoid();
     this.outputSessionId = opts.output_session_id ?? this.uuid;
@@ -1028,6 +1056,28 @@ export class Job {
       } else if (file.content !== undefined) {
         fileOps.push(() => runFileOperation(() => this.writeFile(file, operationContext)));
       }
+    }
+    /* Mount trees are built in the same batch: the prime abort signal reaches
+     * their fetches, and a failure elsewhere cancels them. */
+    if (this.remoteMounts) {
+      const remoteMounts = this.remoteMounts;
+      fileOps.push(() => runFileOperation(async () => {
+        this.remoteMountsState = await materializeRemoteMounts(
+          remoteMounts,
+          (file, signal) => this.fetchMountObject(file, signal),
+          config.max_file_size,
+          controller.signal,
+          // ponytail: this op holds one prime slot, so the inner pool gets the rest
+          Math.max(1, config.prime_concurrency - 1),
+          (target, type) =>
+            applySandboxPathPermissionsNoFollow(
+              target,
+              this.sandboxIdentity(),
+              type === 'file' ? SANDBOX_FILE_MODE : SANDBOX_DIR_MODE,
+              type,
+            ),
+        );
+      }));
     }
     let nextOperation = 0;
     const runPrimeWorker = async (): Promise<void> => {
@@ -1505,6 +1555,26 @@ export class Job {
     });
   }
 
+  /** Fetches one remote-mount object through the same path as files[] refs. */
+  private async fetchMountObject(file: RemoteMountFile, signal?: AbortSignal): Promise<Response> {
+    const ref: TFile = {
+      id: file.id,
+      storage_session_id: file.storage_session_id,
+      input_cache_key: file.input_cache_key,
+      name: file.name ?? file.id,
+    };
+    for (let attempt = 1; ; attempt++) {
+      const response = await this.fetchInputObject(ref, signal);
+      if (response.ok) return response;
+      await response.body?.cancel().catch(() => {});
+      if (response.status === 401 || (response.status === 403 && !this.isLegacyGatewayDenial(response))) {
+        throw new InputAuthorizationError(response.status);
+      }
+      if (attempt >= 5) throw new Error(`HTTP error: ${response.status}`);
+      await sleep(500 * 2 ** (attempt - 1), signal);
+    }
+  }
+
   private inputIdentity(file: TFile): string {
     return file.input_cache_key ?? inputCacheKey(file.storage_session_id ?? '', file.id ?? '');
   }
@@ -1629,6 +1699,12 @@ export class Job {
       HOME: '/mnt/data',
     };
 
+    if (this.remoteMountsState) {
+      envVars.PYTHONPATH = [envVars.PYTHONPATH, REMOTE_MOUNTS_HOOK_DST].filter(Boolean).join(':');
+      envVars[REMOTE_MOUNTS_ENV] = JSON.stringify(this.remoteMountsState.mountPaths);
+      envVars[REMOTE_MOUNTS_NONCE_ENV] = this.remoteMountsNonce;
+    }
+
     let extraPkgdirs: string[] | undefined;
     if (this.runtime.language === 'bash') {
       const linkTarget: { nodeModulesPath?: string } = {};
@@ -1649,7 +1725,22 @@ export class Job {
       identity: this.sandboxIdentity(),
       enableToolCallPipes: this.toolCallPipesEnabled && script === 'run',
       suppressSuccessLogs: this.isSynthetic,
+      ...(this.remoteMountsState ? { extraBinds: this.remoteMountsState.binds } : {}),
     });
+  }
+
+  /** Strips this job's report blocks from the results; returns the stubs hit. */
+  private collectRemoteMountsRequired(results: Array<NsJailResult | undefined>): string[] {
+    if (!this.remoteMounts) return [];
+    const stubs = stubPaths(this.remoteMounts);
+    const read = new Set<string>();
+    for (const result of results) {
+      if (!result) continue;
+      const extracted = extractRemoteMountsRequired([result.stderr, result.output], this.remoteMountsNonce, stubs);
+      [result.stderr, result.output] = extracted.texts;
+      for (const p of extracted.read) read.add(p);
+    }
+    return [...read].slice(0, 64);
   }
 
   async execute(): Promise<ExecuteResult> {
@@ -1700,6 +1791,8 @@ export class Job {
 
     await this.handleSessionFiles();
 
+    const remoteMountsRead = this.collectRemoteMountsRequired([compile, run]);
+
     return {
       compile,
       run,
@@ -1711,6 +1804,7 @@ export class Job {
         ? { deleted_files: this.deletedFiles }
         : {}),
       ...(this.artifactTruncation ? { artifact_truncation: this.artifactTruncation } : {}),
+      ...(remoteMountsRead.length > 0 ? { remote_mounts_required: { read: remoteMountsRead } } : {}),
     };
   }
 
@@ -1755,6 +1849,8 @@ export class Job {
       }
     }
 
+    await this.collectRemoteMountOutputs();
+
     /* Generated files get priority in sessionFiles; fill remaining slots up
      * to max_output_files with inherited refs (unchanged downloaded inputs
      * and unchanged inherited .dirkeep markers). This bounds the response
@@ -1766,6 +1862,55 @@ export class Job {
     }
     for (const ref of this.inheritedRefs.slice(remaining)) {
       this.recordArtifactTruncation('max_files', ref.name);
+    }
+  }
+
+  /** Copy-on-write: modified loaded files and new files under a remote mount become
+   * ordinary outputs (same per-file size limit and output cap) tagged `remote_mount`. */
+  private async collectRemoteMountOutputs(): Promise<void> {
+    const state = this.remoteMountsState;
+    if (!state) return;
+    let changes: Awaited<ReturnType<typeof findRemoteMountChanges>>;
+    try {
+      changes = await findRemoteMountChanges(
+        state,
+        (mountPath, reason) => this.recordArtifactTruncation(reason, mountPath),
+        undefined,
+        config.max_output_files,
+      );
+    } catch (err) {
+      this.log.error({ err }, 'Error scanning remote mount trees');
+      this.recordArtifactTruncation('unreadable', '.');
+      return;
+    }
+    for (const change of changes) {
+      if (change.size > this.runtime.max_file_size) {
+        this.recordArtifactTruncation('size', change.mountPath);
+        await change.handle?.close().catch(() => {});
+        continue;
+      }
+      if (this.generatedFiles.length >= config.max_output_files) {
+        this.recordArtifactTruncation('max_files', change.mountPath);
+        await change.handle?.close().catch(() => {});
+        continue;
+      }
+      if (!change.handle) {
+        this.recordArtifactTruncation('unreadable', change.mountPath);
+        continue;
+      }
+      const id = nanoid();
+      this.sessionFiles.push({
+        id,
+        name: change.name,
+        storage_session_id: this.outputSessionId,
+        remote_mount: { path: change.mountPath, change: change.change },
+      });
+      this.generatedFiles.push({
+        id,
+        name: change.name,
+        path: change.hostPath,
+        handle: change.handle,
+      });
     }
   }
 
@@ -2630,7 +2775,8 @@ export class Job {
 
     let size: number;
     try {
-      const lstat = await fsp.lstat(file.path);
+      /* Remote-mount outputs carry a verified fd: never re-open by name. */
+      const lstat = file.handle ? await file.handle.stat() : await fsp.lstat(file.path);
       if (lstat.isSymbolicLink()) {
         this.log.error({ file: file.name }, 'Refusing to upload a symlink');
         return null;
@@ -2669,7 +2815,8 @@ export class Job {
         'Content-Length': String(size),
       });
       /* See computeFileHash: numeric O_NOFOLLOW is only typed via fsp.open. */
-      uploadHandle = await fsp.open(file.path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      uploadHandle =
+        file.handle ?? (await fsp.open(file.path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW));
       stream = uploadHandle.createReadStream();
       stream.on('error', (error) => {
         this.log.warn({ file: file.name, err: error }, 'Upload file stream error');
@@ -2721,6 +2868,14 @@ export class Job {
     }
 
     let outcome: 'removed' | 'preserved' | 'retained' | 'error' = 'error';
+    for (const f of this.generatedFiles) await f.handle?.close().catch(() => {});
+    const remoteMountsState = this.remoteMountsState;
+    this.remoteMountsState = undefined;
+    if (remoteMountsState) {
+      await removeRemoteMounts(remoteMountsState.root).catch(error => {
+        this.log.error({ err: error }, 'Failed to remove remote mount trees');
+      });
+    }
     try {
       /* Session mode: the workspace and pinned UID belong to the long-lived
        * session, not this job. Keep both so the next call sees prior files;
