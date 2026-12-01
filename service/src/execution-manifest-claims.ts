@@ -1,6 +1,7 @@
 import { env } from './config';
 import type * as t from './types';
 import { buildExecutionIdentity } from './execution-identity';
+import { payloadRemoteMountFiles } from './service/remote-mounts';
 import {
   EXECUTION_MANIFEST_VERSION,
   type ExecutionManifestClaims,
@@ -30,8 +31,7 @@ function isPayloadFileRef(file: t.PayloadBody['files'][number]): file is Payload
 }
 
 export function collectManifestInputFiles(payload: t.PayloadBody): ExecutionManifestInputFile[] {
-  return payload.files
-    .filter(isPayloadFileRef)
+  return [...payload.files.filter(isPayloadFileRef), ...payloadRemoteMountFiles(payload)]
     .map(file => ({ id: file.id, session_id: file.storage_session_id, name: file.name }))
     .sort((a, b) => (
       a.session_id.localeCompare(b.session_id) ||
