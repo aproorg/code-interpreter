@@ -4,6 +4,7 @@ import { logger } from './logger';
 import { config } from './config';
 import { validateHardenedSandboxStartup } from './secure-startup';
 import { initializeSandboxWorkspaceIsolation, startWorkspaceReaper } from './workspace-isolation';
+import { sweepRemoteMountTrees } from './remote-mounts';
 import { httpMetricsMiddleware, metricsHandler } from './metrics';
 import { positiveInt, shutdownTelemetry, traceHttpRequest } from './telemetry';
 import { startWarmupCommand } from './warmup';
@@ -69,6 +70,10 @@ async function main(): Promise<void> {
   validateHostedAppStartup();
   validateHardenedSandboxStartup();
   await initializeSandboxWorkspaceIsolation();
+  /* Trees of a runner that died mid-job; a fresh runner has no job using them. */
+  await sweepRemoteMountTrees()
+    .then(removed => { if (removed > 0) logger.info({ removed }, 'Removed leftover remote mount trees'); })
+    .catch(err => logger.warn({ err }, 'Remote mount tree sweep failed'));
   await startWarmupCommand();
 
   const [address, port] = config.bind_address.split(':');

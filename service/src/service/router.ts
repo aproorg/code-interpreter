@@ -29,6 +29,7 @@ import { jobsSubmitted } from '../metrics';
 import { captureTraceCarrier, withSpan } from '../telemetry';
 import { Jobs, Languages } from '../enum';
 import { FileRefAuthorizationError, authorizeRequestedFiles } from './file-authorization';
+import { gateRemoteMounts, loadedRemoteMountFiles, relabelMountFileError, withAuthorizedMountFiles } from './remote-mounts';
 import { createUploadSessionRegistrar } from './upload-session';
 import { recordSessionOwnership } from '../session-ownership';
 import { normalizeProgrammaticTimeoutMs, prepareSandboxJobSecurity } from '../sandbox-egress';
@@ -199,6 +200,16 @@ router.post('/exec', executionLimiter, async (req: t.AuthenticatedRequest, res) 
     return res.status(400).json({ error: (error as Error).message });
   }
 
+  /* Opt-in: absent or null `remote_mounts` makes the gate a no-op. */
+  const gate = gateRemoteMounts({
+    value: body.remote_mounts,
+    backend: env.SANDBOX_BACKEND,
+    topLevelFiles: Array.isArray(files) ? files.length : 0,
+    maxInputFiles: env.INPUT_MANIFEST_MAX_FILES,
+  });
+  if (!gate.ok) return res.status(400).json(gate.body);
+  const remoteMounts = gate.mounts;
+
   let bridgeWorkerId: string | undefined;
   try {
     const bridgeSelection = resolveBridgeWorkerSelection({
@@ -239,14 +250,25 @@ router.post('/exec', executionLimiter, async (req: t.AuthenticatedRequest, res) 
 
   let authorizedFiles: t.RequestFile[];
   try {
-    authorizedFiles = await authorizeRequestedFiles({
+    /* Loaded remote-mount refs take the same authorization as files[]: one
+     * call, then split back (top-level first, mount refs in entry order). */
+    const mountFiles = remoteMounts ? loadedRemoteMountFiles(remoteMounts) : [];
+    const topLevel = Array.isArray(files) ? files.length : 0;
+    const authorizedAll = await authorizeRequestedFiles({
       req,
-      files,
+      files: mountFiles.length > 0 && (files == null || Array.isArray(files))
+        ? [...(files ?? []), ...mountFiles]
+        : files,
       store: connection,
     });
+    authorizedFiles = mountFiles.length > 0 ? authorizedAll.slice(0, topLevel) : authorizedAll;
     body.files = authorizedFiles.length > 0 ? authorizedFiles : undefined;
+    if (remoteMounts) {
+      body.remote_mounts = withAuthorizedMountFiles(remoteMounts, authorizedAll.slice(topLevel));
+    }
   } catch (error) {
-    if (sendFileRefAuthorizationError(error, res, req)) return;
+    const relabelled = remoteMounts ? relabelMountFileError(error, remoteMounts, Array.isArray(files) ? files.length : 0) : error;
+    if (sendFileRefAuthorizationError(relabelled, res, req)) return;
     logger.error(`[${INSTANCE_ID}] Error authorizing file refs:`, error);
     return res.status(500).json({ error: 'Internal server error' });
   }

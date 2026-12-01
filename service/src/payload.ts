@@ -10,7 +10,7 @@ export function createPayload({
   isPyPlot,
   session_id,
 }: t.CreatePayload): t.PayloadBody {
-  const { lang: rawLang, code: userCode, args, files } = req.body as t.RequestBody;
+  const { lang: rawLang, code: userCode, args, files, remote_mounts } = req.body as t.RequestBody;
   const language = resolveLanguage(rawLang);
   if (language === undefined) {
     throw new Error(`Unsupported language: ${rawLang}`);
@@ -63,6 +63,17 @@ export function createPayload({
         name: obj.name,
       });
     });
+  }
+
+  if (remote_mounts) {
+    /* Only when the request carried `remote_mounts`: no key otherwise, so
+     * callers that never send it get a byte-identical runner payload. */
+    payload.remote_mounts = remote_mounts.map(mount => ({
+      path: mount.path,
+      entries: mount.entries.map(({ file, ...entry }) => (file
+        ? { ...entry, file: { id: file.id, storage_session_id: file.storage_session_id, name: file.name } }
+        : entry)),
+    }));
   }
 
   return payload;

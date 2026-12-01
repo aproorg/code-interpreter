@@ -26,6 +26,7 @@ import {
 import { refreshEgressGrantClaims } from './sandbox-egress';
 import { buildSandboxExecuteRequest } from './sandbox-dispatch';
 import { prepareInputDelivery } from './runtime-session/input-delivery';
+import { remoteMountsRequiredField } from './service/remote-mounts';
 import { SessionFilesError } from './runtime-session/files';
 import { resolveRuntimeSessionForJob } from './runtime-session/job-policy';
 import {
@@ -315,6 +316,10 @@ async function processJobInner(job: t.ExecuteJob): Promise<t.ExecuteResult> {
         ...(responseData.artifact_truncation != null
           ? { artifact_truncation: responseData.artifact_truncation }
           : {}),
+        ...remoteMountsRequiredField(
+          payload.remote_mounts != null,
+          responseData.remote_mounts_required,
+        ),
         stdout,
         stderr,
         ...(responseData.pending_tool_calls_payload != null

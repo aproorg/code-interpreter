@@ -19,6 +19,7 @@ import { activeSandboxExecutions, recordSandboxExecution } from '../metrics';
 import { classifySandboxSafeError } from '../safe-error';
 import { withSpan } from '../telemetry';
 import { checkSandboxWorkspaceHealth } from '../workspace-isolation';
+import { RemoteMountsError, validateRemoteMounts, type RemoteMount } from '../remote-mounts';
 import type { SessionWorkspace } from '../session-workspace';
 import {
   RUNTIME_SESSION_ID_HEADER,
@@ -194,6 +195,7 @@ export interface ExecuteRequestBody {
   egress_grant?: string;
   execution_manifest?: string;
   tool_call_socket?: boolean;
+  remote_mounts?: unknown;
 }
 
 export const ENV_VAR_KEY_RE = /^[A-Z_][A-Z0-9_]*$/i;
@@ -312,6 +314,18 @@ function getJob(
   validateExecuteArguments(args, stdin);
   files = deduplicateFilesByDestination(files);
   validateExecuteFiles(files);
+  let remoteMounts: RemoteMount[] | undefined;
+  if (body.remote_mounts != null) {
+    try {
+      remoteMounts = validateRemoteMounts(body.remote_mounts, {
+        /* refs only: the injected source file (inline content) is not an input. */
+        inputFileCount: files.filter(file => file.id != null).length,
+        maxInputFiles: config.max_input_files,
+      });
+    } catch (error) {
+      throw error instanceof RemoteMountsError ? { code: error.code, message: error.message } : error;
+    }
+  }
 
   const rt = getLatestRuntimeMatchingLanguageVersion(language, version);
   if (!rt) {
@@ -391,6 +405,7 @@ function getJob(
     tool_call_socket_enabled: toolCallSocketEnabled,
     is_synthetic: isSynthetic,
     session,
+    ...(remoteMounts ? { remote_mounts: remoteMounts } : {}),
   });
 }
 
