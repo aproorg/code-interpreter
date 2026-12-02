@@ -21,10 +21,12 @@ If the shim library is missing, the launcher prints `lo-socket-shim: /usr/local/
 ## Keeping it working
 
 - `tests/soffice_in_jail_image.ts` runs real conversions through the production guest image, inside the real jail. It also runs a control job with the shim disabled and requires it to fail with `ERROR 4 forking process`, which proves the ban is still active.
-- `.github/workflows/apro-soffice.yml` runs that test on `pull_request` and on `push` to `sync/**`, on amd64 and arm64. Upstream's `ci.yml` is not edited, because every sync overwrites it.
+- `.github/workflows/apro-soffice.yml` runs that test on `pull_request` and on `push` to `main` and `sync/**`, on amd64 and arm64. Upstream's `ci.yml` is not edited, because every sync overwrites it.
+- The same workflow runs `scripts/apro-policy-unchanged.sh <upstream> <base>`. It renders the seccomp policy at HEAD and at the upstream commit, and requires them to be byte-identical. It also requires `api/src/nsjail.ts` and `api/config/sandbox.cfg` to be unchanged since the fork's base. Both refs are written in the workflow.
 
 ## When it breaks
 
 - An upstream sync that changes the seccomp policy or the launcher makes the check red. Read the failing conversion in the job log first.
+- After a sync, the policy check compares against old refs. Re-read the new policy, then update both refs in the workflow: the synced upstream commit and the fork commit the sync lands on.
 - A LibreOffice upgrade that renames `oosplash` breaks the hook. The in-jail test catches this.
 - A missing shim fails with the message above and exit 127, not with a silent fallback.

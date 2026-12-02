@@ -27,7 +27,9 @@ writeFileSync(`${runtime}/run`, '#!/bin/sh\nexec /bin/bash "$@"\n', { mode: 0o75
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 const base = 'http://127.0.0.1:2000/api/v2';
 
-// Production default limits apply unless a case passes its own environment.
+// Production open-file and process limits apply unless a case passes its own
+// environment. The run timeout, CPU time and output cap are raised so one job can
+// run many conversions; each conversion is timed under 30 s inside the job instead.
 function startServer(extraEnvironment: Record<string, string> = {}) {
   const child = spawn('/sandbox_api/entrypoint.sh', [], {
     env: {
