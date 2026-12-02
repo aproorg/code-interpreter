@@ -16,9 +16,12 @@ enum { NOT_FAKE = 0, PAIR_END, LISTENER };
 
 /* Entry 'kind' is written last on creation and cleared first on close, so a
  * reused descriptor number is never mistaken for a fake one. 'partner' is a
- * listener's write end: closing it wakes a blocked accept. */
+ * listener's write end: closing it wakes a blocked accept. 'owner' is the
+ * reverse link, so a partner closed on its own cannot be closed again through
+ * a number that has since been reused. */
 static signed char kind_of[FAKE_DESCRIPTOR_LIMIT];
 static int partner_of[FAKE_DESCRIPTOR_LIMIT];
+static int owner_of[FAKE_DESCRIPTOR_LIMIT];
 
 #define REAL(name) \
     ({ static __typeof__(&name) real; \
@@ -32,7 +35,22 @@ static int kind(int descriptor) {
 
 static void release_partner(int descriptor) {
     int partner = __atomic_exchange_n(&partner_of[descriptor], -1, __ATOMIC_ACQ_REL);
-    if (partner >= 0) REAL(close)(partner);
+    if (partner < 0) return;
+    __atomic_store_n(&kind_of[partner], NOT_FAKE, __ATOMIC_RELEASE);
+    __atomic_store_n(&owner_of[partner], -1, __ATOMIC_RELEASE);
+    REAL(close)(partner);
+}
+
+/* Called before a descriptor number stops being the fake it was. */
+static void forget(int descriptor) {
+    if (kind(descriptor) == NOT_FAKE) return;
+    __atomic_store_n(&kind_of[descriptor], NOT_FAKE, __ATOMIC_RELEASE);
+    int owner = __atomic_exchange_n(&owner_of[descriptor], -1, __ATOMIC_ACQ_REL);
+    if (owner >= 0) {
+        int expected = descriptor;
+        __atomic_compare_exchange_n(&partner_of[owner], &expected, -1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+    release_partner(descriptor);
 }
 
 /* Both ends are made by pipe2; any end the table cannot hold is closed. */
@@ -53,6 +71,7 @@ int socketpair(int domain, int type, int protocol, int descriptors[2]) {
     if (make_pipe((type & SOCK_CLOEXEC ? O_CLOEXEC : 0) | (type & SOCK_NONBLOCK ? O_NONBLOCK : 0), ends) != 0) return -1;
     for (int index = 0; index < 2; index++) {
         partner_of[ends[index]] = -1;
+        owner_of[ends[index]] = -1;
         __atomic_store_n(&kind_of[ends[index]], PAIR_END, __ATOMIC_RELEASE);
         descriptors[index] = ends[index];
     }
@@ -66,6 +85,8 @@ int socket(int domain, int type, int protocol) {
     if (!(type & SOCK_CLOEXEC)) fcntl(ends[0], F_SETFD, 0);
     partner_of[ends[0]] = ends[1];
     partner_of[ends[1]] = -1;
+    owner_of[ends[0]] = -1;
+    owner_of[ends[1]] = ends[0];
     __atomic_store_n(&kind_of[ends[1]], PAIR_END, __ATOMIC_RELEASE);
     __atomic_store_n(&kind_of[ends[0]], LISTENER, __ATOMIC_RELEASE);
     return ends[0];
@@ -90,6 +111,7 @@ int listen(int descriptor, int backlog) {
 /* Nobody connects to a fake listener: block until shutdown() or close() wakes it. */
 static int accept_fake(int descriptor) {
     if (kind(descriptor) != LISTENER) { errno = EINVAL; return -1; }
+    if (fcntl(descriptor, F_GETFL) & O_NONBLOCK) { errno = EAGAIN; return -1; }
     struct pollfd waiting = { .fd = descriptor, .events = POLLIN };
     for (;;) {
         int ready = poll(&waiting, 1, -1);
@@ -119,9 +141,25 @@ int shutdown(int descriptor, int how) {
 }
 
 int close(int descriptor) {
-    if (kind(descriptor) != NOT_FAKE) {
-        __atomic_store_n(&kind_of[descriptor], NOT_FAKE, __ATOMIC_RELEASE);
-        release_partner(descriptor);
-    }
+    forget(descriptor);
     return REAL(close)(descriptor);
+}
+
+int close_range(unsigned int first, unsigned int last, int flags) {
+    if (!(flags & CLOSE_RANGE_CLOEXEC))
+        for (unsigned int descriptor = first; descriptor <= last && descriptor < FAKE_DESCRIPTOR_LIMIT; descriptor++)
+            forget((int)descriptor);
+    return REAL(close_range)(first, last, flags);
+}
+
+int dup2(int old_descriptor, int new_descriptor) {
+    int result = REAL(dup2)(old_descriptor, new_descriptor);
+    if (result >= 0 && old_descriptor != new_descriptor) forget(new_descriptor);
+    return result;
+}
+
+int dup3(int old_descriptor, int new_descriptor, int flags) {
+    int result = REAL(dup3)(old_descriptor, new_descriptor, flags);
+    if (result >= 0) forget(new_descriptor);
+    return result;
 }
