@@ -112,6 +112,23 @@ components:
           type: string
         path:
           type: string
+        remote_mount:
+          type: object
+          description: >-
+            Present only when the request had `remote_mounts`. This output was
+            copied out of a mount (mounts are copy-on-write; the remote source is
+            never touched): `path` is the absolute sandbox path, `change` is
+            `modified` for a loaded file whose bytes changed and `created` for a
+            new regular file. The caller decides whether to save it back.
+          properties:
+            path:
+              type: string
+            change:
+              type: string
+              enum: [modified, created]
+          required:
+            - path
+            - change
 
     RequestFile:
       type: object
@@ -170,6 +187,58 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/FileRef'
+        remote_mounts_required:
+          type: object
+          description: >-
+            Present only when the request had `remote_mounts` and user code
+            tried to read stub entries. `read` lists the absolute sandbox paths
+            (at most 64) so the caller can load them and run again.
+          properties:
+            read:
+              type: array
+              items:
+                type: string
+          required:
+            - read
+
+    RemoteMountEntry:
+      type: object
+      required:
+        - path
+        - type
+      properties:
+        path:
+          type: string
+          description: >-
+            Path relative to the mount, `/`-separated. No empty, `.` or `..`
+            segment, no leading or trailing `/`, no backslash, no NUL or
+            control character; each segment 1..255 UTF-8 bytes, whole path at
+            most 1024 bytes, depth at most 16. Unique within the mount. A file
+            entry cannot be the parent of another entry.
+        type:
+          type: string
+          enum: [file, dir]
+        size:
+          type: integer
+          minimum: 0
+          description: Optional, `file` entries only. A non-negative safe integer.
+        file:
+          $ref: '#/components/schemas/RequestFile'
+
+    RemoteMount:
+      type: object
+      required:
+        - path
+        - entries
+      properties:
+        path:
+          type: string
+          pattern: '^/mnt/[a-z0-9][a-z0-9-]{0,30}$'
+          description: Mount point in the sandbox. Not `/mnt/data`; unique per request.
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/RemoteMountEntry'
 
     RequestBody:
       type: object
@@ -212,6 +281,23 @@ components:
             Stable opaque hint for stateful runtime reuse. The server binds it
             to the authenticated tenant and user. Required in strict runtime
             session mode and ignored by the default stateless profile.
+        remote_mounts:
+          type: array
+          minItems: 1
+          maxItems: 4
+          items:
+            $ref: '#/components/schemas/RemoteMount'
+          description: >-
+            Optional read-only folder trees mounted in the sandbox at each
+            mount `path`. A `file` entry with `file` is loaded (its bytes
+            appear read-only, authorized like `files[]`); one without is a stub
+            that is listed but fails with EACCES when read. At most 5000
+            entries in total and 64 loaded files; loaded files count toward the
+            same input-file limit as `files[]` (combined cap 256 input files). A
+            `null` value is treated as absent. Failures return 400
+            `invalid_remote_mounts` with a `message`. The `remote-bridge`
+            backend returns 400 `remote_mounts_unsupported`. Not accepted on
+            `/exec/programmatic`. Omitting the field changes nothing.
 
     FileObject:
       type: object
