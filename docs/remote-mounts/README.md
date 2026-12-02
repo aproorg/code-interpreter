@@ -79,7 +79,8 @@ without `remote_mounts` never get this key (the service strips it). Saving back 
 - Per execution, the runner builds each mount tree in a fresh runner-owned directory **outside** the session
   workspace (so it is never collected as output, never checkpointed, and cleaned up after the job):
   created with no-follow / exclusive semantics, no symlinks. Directories (`0700`) and loaded files (`0600`) are then
-  handed to the sandbox user exactly like `/mnt/data` entries (same chown helper, per-job uid); stubs stay empty,
+  handed to the sandbox user exactly like `/mnt/data` entries (same chown helper, per-job uid); stubs are sparse files (no data
+  blocks) sized to the entry's declared `size`, so `ls -l` shows the real size (0 if none declared),
   mode `0000`, owned by the runner. Only the hook directory is sealed `0555`.
 - Loaded bytes are fetched exactly like other input refs (file-server / egress gateway, or the pushed input cache on
   `lambda-microvm`), with the same size limits.

@@ -241,7 +241,8 @@ describe('materializeRemoteMounts', () => {
             entries: [
                 { path: 'Testing', type: 'dir' },
                 { path: 'Testing/data.csv', type: 'file', file },
-                { path: 'Testing/stub.docx', type: 'file' },
+                { path: 'Testing/stub.docx', type: 'file', size: 123456 },
+                { path: 'Testing/nosize.docx', type: 'file' },
                 { path: 'a/b/c.txt', type: 'file', file },
             ],
         },
@@ -249,7 +250,7 @@ describe('materializeRemoteMounts', () => {
     const fetchBytes = async (): Promise<Response> =>
         new Response('a,b\n1,2\n');
 
-    test('builds writable dirs 0700, loaded 0600, stubs empty 0000, no symlinks', async () => {
+    test('builds writable dirs 0700, loaded 0600, sparse stubs 0000 with declared size, no symlinks', async () => {
         const m = await materializeRemoteMounts(tree, fetchBytes, 1000);
         roots.push(m.root);
         const bind = m.binds.find(b => b.dst === '/mnt/google-drive')!;
@@ -263,7 +264,9 @@ describe('materializeRemoteMounts', () => {
         ).toBe('a,b\n1,2\n');
         const stub = stat('Testing/stub.docx');
         expect(stub.mode & 0o777).toBe(0);
-        expect(stub.size).toBe(0);
+        expect(stub.size).toBe(123456);
+        expect(stub.blocks).toBeLessThanOrEqual(8);
+        expect(stat('Testing/nosize.docx').size).toBe(0);
         for (const rel of [
             'Testing',
             'Testing/data.csv',
@@ -273,6 +276,21 @@ describe('materializeRemoteMounts', () => {
             expect(stat(rel).isSymbolicLink()).toBe(false);
         }
         expect(m.binds.find(b => b.dst === '/mnt/.codeapi-hook')).toBeDefined();
+    });
+
+    test('a declared stub size the filesystem cannot hold falls back to an empty stub, the run goes on', async () => {
+        const huge: RemoteMount[] = [
+            {
+                path: '/mnt/google-drive',
+                entries: [{ path: 'big.bin', type: 'file', size: 2 ** 52 }],
+            },
+        ];
+        const m = await materializeRemoteMounts(huge, fetchBytes, 1000);
+        roots.push(m.root);
+        const bind = m.binds.find(b => b.dst === '/mnt/google-drive')!;
+        const stub = fs.lstatSync(path.join(bind.src, 'big.bin'));
+        expect(stub.mode & 0o777).toBe(0);
+        expect(stub.size).toBe(0);
     });
 
     test('removeRemoteMounts deletes the sealed tree', async () => {
