@@ -1,0 +1,30 @@
+# LibreOffice in the jail (fork note)
+
+This fork runs LibreOffice inside the sandbox jail through a preload library, `lo-socket-shim`. This note records why the shim exists, what it changes, and what keeps it working. It is fork-only and is not meant for upstream.
+
+## Why the shim exists
+
+The jail denies `socket()` and `socketpair()`. Upstream decided this in [ADR 0012](adr/0012-pipe-only-python-runtime.md), which removes the Unix stream socketpairs the Python runtime used to keep. LibreOffice needs a socketpair to start, so without a change every `soffice` conversion fails with `ERROR 4 forking process`.
+
+The seccomp policy stays byte-identical to the last synced upstream commit. Re-enabling `AF_UNIX` sockets would reopen the `MSG_OOB` use-after-free class, so the fork adapts LibreOffice instead of the policy.
+
+## What the shim does
+
+- Source: `docker/lo-socket-shim.c`, built as `/usr/local/lib/lo-socket-shim.so` in the gcc build stage of `api/Dockerfile`. It is not built in the runtime stage.
+- It fakes only `socketpair(AF_UNIX)` and `socket(AF_UNIX)`, backing them with anonymous pipes. It exports `socket`, `bind`, `listen`, `accept`, `accept4`, `shutdown` and `close`.
+- Every call on a descriptor the shim did not create goes straight to the real libc symbol through `dlsym(RTLD_NEXT, ...)`.
+- The launcher is wrapped, not the binary. `/usr/lib/libreoffice/program/oosplash` is a `#!/bin/sh` script that preloads the shim and `exec`s `oosplash.real`. Every LibreOffice entry (`soffice`, `libreoffice`, `loffice`, `program/soffice`) execs `oosplash`, so one hook covers all of them.
+- Other jobs never see the shim. Their `LD_PRELOAD` is unset and no shim is mapped.
+
+If the shim library is missing, the launcher prints `lo-socket-shim: /usr/local/lib/lo-socket-shim.so is missing; LibreOffice cannot start in this sandbox` to stderr and exits 127.
+
+## Keeping it working
+
+- `tests/soffice_in_jail_image.ts` runs real conversions through the production guest image, inside the real jail. It also runs a control job with the shim disabled and requires it to fail with `ERROR 4 forking process`, which proves the ban is still active.
+- `.github/workflows/apro-soffice.yml` runs that test on `pull_request` and on `push` to `sync/**`, on amd64 and arm64. Upstream's `ci.yml` is not edited, because every sync overwrites it.
+
+## When it breaks
+
+- An upstream sync that changes the seccomp policy or the launcher makes the check red. Read the failing conversion in the job log first.
+- A LibreOffice upgrade that renames `oosplash` breaks the hook. The in-jail test catches this.
+- A missing shim fails with the message above and exit 127, not with a silent fallback.
