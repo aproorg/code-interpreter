@@ -46,6 +46,8 @@ export type FileRef = {
    * inputs distinctly from generated outputs and skip post-processing.
    */
   inherited?: true;
+  /** Only when the request had `remote_mounts`: output copied out of a mount (copy-on-write). */
+  remote_mount?: { path: string; change: 'modified' | 'created' };
 };
 
 /**
@@ -144,6 +146,7 @@ export type ExecuteResponse = {
   deleted_files?: string[];
   artifact_delivery?: ArtifactDeliveryFailure;
   artifact_truncation?: ArtifactTruncation;
+  remote_mounts_required?: RemoteMountsRequired;
 };
 
 export interface RequestBody {
@@ -154,6 +157,7 @@ export interface RequestBody {
   args?: string[];
   user_id?: string;
   files?: RequestFile[];
+  remote_mounts?: RemoteMount[];
   /**
    * Optional stable identity hint (e.g. conversation id) for stateful
    * runtime sessions. Never a security boundary: the server derives the
@@ -188,6 +192,16 @@ export interface FileObject {
   contentType?: string;
 }
 
+export type RemoteMountEntry = {
+  path: string;
+  type: 'file' | 'dir';
+  size?: number;
+  /** Loaded file: authorized like top-level `files[]`. Absent = stub. */
+  file?: RequestFile;
+};
+export type RemoteMount = { path: string; entries: RemoteMountEntry[] };
+export type RemoteMountsRequired = { read: string[] };
+
 export type PayloadFile = { name: string; content: string };
 export type PayloadFileRef = {
   id: string;
@@ -200,6 +214,9 @@ export type PayloadFileRef = {
    */
   input_cache_key?: string;
 };
+
+export type PayloadRemoteMountEntry = Omit<RemoteMountEntry, 'file'> & { file?: PayloadFileRef };
+export type PayloadRemoteMount = { path: string; entries: PayloadRemoteMountEntry[] };
 
 export interface PayloadBody {
   language: string;
@@ -226,6 +243,8 @@ export interface PayloadBody {
    * consumed by the sandbox, so they're intentionally not on this
    * shape. */
   files: Array<PayloadFile | PayloadFileRef>;
+  /** Read-only remote trees; the key is absent unless the request had `remote_mounts`. */
+  remote_mounts?: PayloadRemoteMount[];
   /** Top-level execution session id (passed to sandbox to seed Job.uuid). */
   session_id?: string;
   /** Output storage session id/handle used for generated file uploads. */
@@ -272,6 +291,7 @@ export type ExecuteResult = {
   message?: string | null;
   status?: string | null;
   wall_time?: number | null;
+  remote_mounts_required?: RemoteMountsRequired;
     /** Trusted worker control channel; avoids losing replay calls to stdout truncation. */
     pending_tool_calls_payload?: string;
 };

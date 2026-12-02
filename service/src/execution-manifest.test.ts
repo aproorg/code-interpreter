@@ -194,6 +194,49 @@ describe('execution manifest claim construction', () => {
     expect(built.exp).toBeGreaterThan(100);
   });
 
+  test('scopes loaded remote-mount refs like files[] refs', () => {
+    const payload: t.PayloadBody = {
+      language: 'python',
+      version: '3.12.0',
+      files: [
+        { name: 'main.py', content: 'print(1)' },
+        { id: 'file_b', storage_session_id: 'sess_b', name: 'b.csv' },
+      ],
+      remote_mounts: [{
+        path: '/mnt/google-drive',
+        entries: [
+          { path: 'a.csv', type: 'file', file: { id: 'file_a', storage_session_id: 'sess_a', name: 'a.csv' } },
+          { path: 'stub.docx', type: 'file', size: 1 },
+        ],
+      }],
+    };
+    expect(collectManifestInputFiles(payload)).toEqual([
+      { id: 'file_a', session_id: 'sess_a', name: 'a.csv' },
+      { id: 'file_b', session_id: 'sess_b', name: 'b.csv' },
+    ]);
+    const { remote_mounts: _omitted, ...without } = payload;
+    expect(collectManifestInputFiles(without)).toEqual([
+      { id: 'file_b', session_id: 'sess_b', name: 'b.csv' },
+    ]);
+  });
+
+  test('pins the input_files shape the API manifest test uses for a loaded mount ref', () => {
+    // Literal mirror of api/src/execution-manifest-request.test.ts serviceClaims().
+    expect(collectManifestInputFiles({
+      language: 'python',
+      version: '3.12',
+      session_id: 'sess_output',
+      files: [{ name: 'main.py', content: 'x' }],
+      remote_mounts: [{
+        path: '/mnt/google-drive',
+        entries: [
+          { path: 'a.csv', type: 'file', file: { id: 'drive_1', storage_session_id: 'sess_drive', name: 'a.csv' } },
+          { path: 'stub.docx', type: 'file' },
+        ],
+      }],
+    })).toEqual([{ id: 'drive_1', session_id: 'sess_drive', name: 'a.csv' }]);
+  });
+
   test('marks tool-call socket access as an explicit signed claim', () => {
     const payload: t.PayloadBody = {
       language: 'python',

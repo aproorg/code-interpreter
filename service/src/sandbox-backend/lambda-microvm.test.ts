@@ -18,6 +18,7 @@ import {
   setRedisForTests as setRegistryRedis,
   writeRuntimeSessionRecord,
 } from '../runtime-session/registry';
+import { inputCacheKey } from '../runtime-session/files';
 import { MemoryCheckpointStore, checkpointObjectKey, checkpointPrefixFor } from '../runtime-session/checkpoint-store';
 import {
   LambdaMicrovmSandboxBackend,
@@ -1198,6 +1199,25 @@ describe('LambdaMicrovmSandboxBackend session execution', () => {
     const untarred = zlib.gunzipSync(lastSessionFilesBody!).toString('latin1');
     expect(untarred).toMatch(/[0-9a-f]{64}/);
     expect(untarred).not.toContain('inputs/data.csv');
+  });
+
+  test('probes loaded remote-mount refs exactly like files[] refs (stubs are not delivered)', async () => {
+    const fake = fakeClient();
+    const backend = makeBackend(fake);
+    const req = request();
+    req.body.remote_mounts = [{
+      path: '/mnt/google-drive',
+      entries: [
+        { path: 'a.csv', type: 'file', file: { id: 'file_2', storage_session_id: 'sess_store_2', name: 'a.csv' } },
+        { path: 'stub.docx', type: 'file', size: 5 },
+      ],
+    }];
+    await backend.execute(req, sessionContext());
+
+    expect(lastProbedRefs.map((r) => r.cache_key)).toEqual([
+      inputCacheKey('sess_store_1', 'file_1'),
+      inputCacheKey('sess_store_2', 'file_2'),
+    ]);
   });
 
   test('a second execution pushes nothing when the VM already holds the object', async () => {
