@@ -23,7 +23,7 @@ minimum_bun=1.4.4
 
 render() {
   git -C "$root" worktree add --detach "$tmp/$1" "$2" >/dev/null 2>&1
-  (cd "$tmp/$1/api" && bun scripts/dump-seccomp-policy.ts >"$tmp/$1.policy")
+  (cd "$tmp/$1/api" && bun ci --silent >/dev/null && bun scripts/dump-seccomp-policy.ts >"$tmp/$1.policy")
   [ -s "$tmp/$1.policy" ] || { echo "empty policy rendered at $2" >&2; exit 1; }
 }
 
