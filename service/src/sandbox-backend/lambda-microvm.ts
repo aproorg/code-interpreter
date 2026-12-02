@@ -38,6 +38,7 @@ import {
 import { injectTraceHeaders, withSpan } from '../telemetry';
 import { SandboxBackendError } from './types';
 import { Jobs } from '../enum';
+import { payloadRemoteMountFiles } from '../service/remote-mounts';
 import { checkpointPipelineBudgetMs } from '../config';
 import logger from '../logger';
 
@@ -1233,7 +1234,7 @@ export class LambdaMicrovmSandboxBackend implements SandboxBackend {
     ctx: SandboxExecuteContext,
     onUnhealthy?: () => Promise<void>,
   ): Promise<void> {
-    const refs = req.inputDelivery ?? sessionFileRefs(req.body.files);
+    const refs = req.inputDelivery ?? sessionFileRefs([...req.body.files, ...payloadRemoteMountFiles(req.body)]);
     if (refs.length === 0) return;
     if (refs.length > SESSION_INPUTS_MAX_COUNT) {
       throw new SessionFilesError(
