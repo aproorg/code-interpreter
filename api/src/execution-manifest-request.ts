@@ -12,6 +12,7 @@ interface ExecuteRequestBody {
   session_id?: string;
   output_session_id?: string;
   files?: TFile[];
+  remote_mounts?: unknown;
 }
 
 interface PayloadFileRef {
@@ -27,6 +28,15 @@ function isPayloadFileRef(file: unknown): file is PayloadFileRef {
     typeof (file as Record<string, unknown>).id === 'string' &&
     (file as Record<string, unknown>).id !== ''
   );
+}
+
+/* Loaded remote_mounts[].entries[].file refs, in the shape the service signs
+ * (service/src/service/remote-mounts.ts payloadRemoteMountFiles). */
+function bodyMountFiles(body: ExecuteRequestBody): unknown[] {
+  if (!Array.isArray(body.remote_mounts)) return [];
+  return body.remote_mounts.flatMap((mount: { entries?: Array<{ file?: unknown }> } | null) => (
+    Array.isArray(mount?.entries) ? mount.entries.flatMap(entry => (entry?.file ? [entry.file] : [])) : []
+  ));
 }
 
 function fileKey(file: ExecutionManifestInputFile): string {
@@ -52,7 +62,7 @@ function assertManifestBodyHashMatches(
      * from the coarse input-file claim tuple. It is therefore safe only when
      * the whole execute body is signed; never admit it through the rolling
      * legacy no-body-hash grace. */
-    const hasInputCacheSelector = Array.isArray(body.files) && body.files.some(
+    const hasInputCacheSelector = [...(Array.isArray(body.files) ? body.files : []), ...bodyMountFiles(body)].some(
       file => file != null
         && typeof file === 'object'
         && typeof (file as TFile).input_cache_key === 'string',
@@ -81,7 +91,7 @@ function assertManifestBodyHashMatches(
 }
 
 export function collectExecuteRequestInputFiles(body: ExecuteRequestBody): ExecutionManifestInputFile[] {
-  const files = Array.isArray(body.files) ? body.files : [];
+  const files = [...(Array.isArray(body.files) ? body.files : []), ...bodyMountFiles(body)];
   return files
     .map((file, index) => {
       if (!isPayloadFileRef(file)) return null;
