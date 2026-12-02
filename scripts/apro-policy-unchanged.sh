@@ -16,15 +16,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Older bun lacks perf_hooks.monitorEventLoopDelay, which metrics.ts calls at import.
-cat >"$tmp/preload.ts" <<'EOF'
-import ph from 'perf_hooks';
-(ph as any).monitorEventLoopDelay = () => ({ enable() {}, disable() {}, reset() {} });
-EOF
+# dump-seccomp-policy.ts imports metrics.ts, which needs perf_hooks.monitorEventLoopDelay.
+minimum_bun=1.4.4
+[ "$(printf '%s\n' "$minimum_bun" "$(bun --version)" | sort -V | head -n1)" = "$minimum_bun" ] \
+  || { echo "bun $(bun --version) is older than $minimum_bun; install bun >= $minimum_bun to render the policy" >&2; exit 2; }
 
 render() {
   git -C "$root" worktree add --detach "$tmp/$1" "$2" >/dev/null 2>&1
-  (cd "$tmp/$1/api" && bun --preload "$tmp/preload.ts" scripts/dump-seccomp-policy.ts >"$tmp/$1.policy")
+  (cd "$tmp/$1/api" && bun scripts/dump-seccomp-policy.ts >"$tmp/$1.policy")
   [ -s "$tmp/$1.policy" ] || { echo "empty policy rendered at $2" >&2; exit 1; }
 }
 
