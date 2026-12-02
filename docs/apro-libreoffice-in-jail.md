@@ -4,14 +4,14 @@ This fork runs LibreOffice inside the sandbox jail through a preload library, `l
 
 ## Why the shim exists
 
-The jail denies `socket()` and `socketpair()`. Upstream decided this in [ADR 0012](adr/0012-pipe-only-python-runtime.md), which removes the Unix stream socketpairs the Python runtime used to keep. LibreOffice needs a socketpair to start, so without a change every `soffice` conversion fails with `ERROR 4 forking process`.
+The jail denies `socket()` and `socketpair()`. Upstream's proposed policy is [ADR 0012](adr/0012-pipe-only-python-runtime.md) (status: Proposed, not a settled decision), which removes the Unix stream socketpairs the Python runtime used to keep. LibreOffice needs a socketpair to start, so without a change every `soffice` conversion fails with `ERROR 4 forking process`.
 
 The seccomp policy stays byte-identical to the last synced upstream commit. Re-enabling `AF_UNIX` sockets would reopen the `MSG_OOB` use-after-free class, so the fork adapts LibreOffice instead of the policy.
 
 ## What the shim does
 
 - Source: `docker/lo-socket-shim.c`, built as `/usr/local/lib/lo-socket-shim.so` in the gcc build stage of `api/Dockerfile`. It is not built in the runtime stage.
-- It fakes only `socketpair(AF_UNIX)` and `socket(AF_UNIX)`, backing them with anonymous pipes. It exports `socket`, `bind`, `listen`, `accept`, `accept4`, `shutdown` and `close`.
+- It fakes only `socketpair(AF_UNIX)` and `socket(AF_UNIX)`, backing them with anonymous pipes. It exports `socketpair`, `socket`, `bind`, `listen`, `accept`, `accept4`, `shutdown` and `close`, plus the interposers `close_range`, `dup2` and `dup3`, which clear a fake descriptor from the table when it is closed or replaced outside `close()`. A non-blocking `accept` on a fake listener returns `EAGAIN`.
 - Every call on a descriptor the shim did not create goes straight to the real libc symbol through `dlsym(RTLD_NEXT, ...)`.
 - The launcher is wrapped, not the binary. `/usr/lib/libreoffice/program/oosplash` is a `#!/bin/sh` script that preloads the shim and `exec`s `oosplash.real`. Every LibreOffice entry (`soffice`, `libreoffice`, `loffice`, `program/soffice`) execs `oosplash`, so one hook covers all of them.
 - Other jobs never see the shim. Their `LD_PRELOAD` is unset and no shim is mapped.
