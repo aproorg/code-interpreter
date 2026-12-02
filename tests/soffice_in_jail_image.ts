@@ -177,6 +177,7 @@ if (mode === 'plain') {
     close: { args: [i32], returns: i32 },
     close_range: { args: [FFIType.u32, FFIType.u32, i32], returns: i32 },
     dup2: { args: [i32, i32], returns: i32 },
+    dup3: { args: [i32, i32, i32], returns: i32 },
     accept: { args: [i32, pointer, pointer], returns: i32 },
     accept4: { args: [i32, pointer, pointer, i32], returns: i32 },
   }).symbols;
@@ -231,6 +232,30 @@ if (mode === 'plain') {
     const third = shim.socket(1, 1, 0);
     shim.close_range(third, third, 0);
     say('listener swept leaves ' + newDescriptors().length);
+  }
+  if (mode === 'interpose') {
+    const O_CLOEXEC = 0o2000000, CLOSE_RANGE_CLOEXEC = 4;
+    const listenerWithPartner = () => {
+      const before = descriptors();
+      const listener = shim.socket(1, 1, 0);
+      const partner = [...descriptors()].map(Number).find((entry) => entry !== listener && !before.has(String(entry)));
+      return { listener, partner };
+    };
+    const first = listenerWithPartner();
+    const stand = openSync('/dev/null', 'r');
+    say('dup3 onto partner ' + shim.dup3(stand, first.partner, O_CLOEXEC));
+    shim.close(first.listener);
+    say('dup3 replaced partner ' + target(first.partner));
+    const second = listenerWithPartner();
+    say('dup3 onto itself ' + shim.dup3(second.listener, second.listener, 0) + ' ' + errno());
+    say('shutdown after failed dup3 ' + shim.shutdown(second.listener, 0));
+    say('accept after failed dup3 ' + shim.accept(second.listener, null, null) + ' ' + errno());
+    const third = listenerWithPartner();
+    const beforeRange = descriptors().size;
+    say('close_range cloexec ' + shim.close_range(Math.min(third.listener, third.partner), Math.max(third.listener, third.partner), CLOSE_RANGE_CLOEXEC));
+    say('close_range cloexec leaves ' + (descriptors().size - beforeRange));
+    say('shutdown after close_range ' + shim.shutdown(third.listener, 0));
+    say('accept after close_range ' + shim.accept(third.listener, null, null) + ' ' + errno());
   }
   if (mode === 'accept') {
     const nonBlocking = shim.socket(1, 1 | 2048, 0);
@@ -357,6 +382,18 @@ echo "PDF exists: $([ -f bad.pdf ] && echo yes || echo no)"
   assert.match(reuse.stdout, /^after close_range reuse \/dev\/null$/m, `closing a listener must leave a reused partner number open: ${JSON.stringify(reuse)}`);
   assert.match(reuse.stdout, /^after dup2 replace \/dev\/null$/m, `closing a listener must leave a dup2-replaced partner number open: ${JSON.stringify(reuse)}`);
   assert.match(reuse.stdout, /^listener swept leaves 0$/m, `close_range over a listener must release its write end: ${JSON.stringify(reuse)}`);
+
+  // dup3 over a listener's write end must not be closed again with the listener; a failing dup3 and a
+  // CLOEXEC-only close_range must leave the table alone.
+  const interposing = await runJob(`LD_PRELOAD=${shimPath} timeout 20 bun probe.ts interpose`, [probeFile]);
+  // Wrong version: no dup3 interposer, so closing the listener closes the number dup3 put /dev/null on.
+  assert.match(interposing.stdout, /^dup3 replaced partner \/dev\/null$/m, `closing a listener must leave a dup3-replaced partner number open: ${JSON.stringify(interposing)}`);
+  // Wrong version: forget() before the real call, so the failed dup3 drops the listener from the table.
+  assert.match(interposing.stdout, /^dup3 onto itself -1 22$/m, `dup3 onto itself must give EINVAL: ${JSON.stringify(interposing)}`);
+  assert.match(interposing.stdout, /^accept after failed dup3 -1 103$/m, `a failed dup3 must leave the listener fake: ${JSON.stringify(interposing)}`);
+  // Wrong version: the CLOEXEC guard removed, so the sweep forgets descriptors the kernel keeps open.
+  assert.match(interposing.stdout, /^close_range cloexec leaves 0$/m, `close_range with CLOEXEC must close nothing: ${JSON.stringify(interposing)}`);
+  assert.match(interposing.stdout, /^accept after close_range -1 103$/m, `close_range with CLOEXEC must leave the listener fake: ${JSON.stringify(interposing)}`);
 
   // accept on a fake listener: non-blocking returns EAGAIN at once; blocking still wakes on shutdown.
   const accepting = await runJob(`LD_PRELOAD=${shimPath} timeout 20 bun probe.ts accept`, [probeFile]);
