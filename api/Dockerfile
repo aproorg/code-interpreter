@@ -37,14 +37,15 @@ COPY api/src/anonymous-pipes.c /tmp/anonymous-pipes.c
 COPY api/src/supervisor-policy.c /tmp/supervisor-policy.c
 COPY --from=node:22.23.4-slim /usr/local/include/node /usr/local/include/node
 COPY docker/rootfs-setup.c /tmp/rootfs-setup.c
-COPY docker/lo-socket-shim.c /tmp/lo-socket-shim.c
-RUN gcc -O2 -shared -fPIC -Wall -Wextra -Werror -o /usr/local/lib/lo-socket-shim.so /tmp/lo-socket-shim.c \
-    && gcc -shared -fPIC -O2 -Wall -Wextra -Werror -I/usr/local/include/node -o /usr/local/lib/anonymous-pipes.node /tmp/anonymous-pipes.c \
+RUN gcc -shared -fPIC -O2 -Wall -Wextra -Werror -I/usr/local/include/node -o /usr/local/lib/anonymous-pipes.node /tmp/anonymous-pipes.c \
     && gcc -O2 -static -Wall -Wextra -Werror -o /usr/local/bin/sandbox-supervisor-policy /tmp/supervisor-policy.c \
     && gcc -O2 -static -Wall -Wextra -Werror -o /usr/local/bin/tool-call-pipe-bridge /tmp/tool-call-pipe-bridge.c \
     && gcc -O2 -static -o /usr/local/bin/spec-guard /tmp/spec-guard.c \
     && gcc -O2 -static -o /usr/local/bin/sandbox-rootfs-setup /tmp/rootfs-setup.c \
     && chmod 0111 /usr/local/bin/spec-guard /usr/local/bin/sandbox-rootfs-setup
+
+COPY docker/lo-socket-shim.c /tmp/lo-socket-shim.c
+RUN gcc -O2 -shared -fPIC -Wall -Wextra -Werror -o /usr/local/lib/lo-socket-shim.so /tmp/lo-socket-shim.c
 
 # Native policy/transport verification without building the full runner.
 FROM nsjail-builder AS nsjail-ipc-test
@@ -161,10 +162,11 @@ RUN cp --remove-destination /etc/libreoffice/registry/main.xcd /usr/lib/libreoff
     && grep -qx 'UserInstallation=file:///mnt/data/.libreoffice' /usr/lib/libreoffice/program/bootstraprc
 
 # The jail denies socketpair() and socket(AF_UNIX), which LibreOffice needs to
-# start. Every entry (soffice, libreoffice, loffice) execs program/oosplash, so
-# preloading the shim there covers them all and no other job sees it.
+# start. Every entry (soffice, libreoffice, loffice, program/soffice) execs
+# program/oosplash, so preloading the shim there covers them all and no other
+# job sees it. The diversion keeps the hook when the package is reinstalled.
 COPY --from=nsjail-builder /usr/local/lib/lo-socket-shim.so /usr/local/lib/lo-socket-shim.so
-RUN mv /usr/lib/libreoffice/program/oosplash /usr/lib/libreoffice/program/oosplash.real \
+RUN dpkg-divert --local --rename --divert /usr/lib/libreoffice/program/oosplash.real --add /usr/lib/libreoffice/program/oosplash \
     && printf '%s\n' \
     '#!/bin/sh' \
     '[ -e /usr/local/lib/lo-socket-shim.so ] || { echo "lo-socket-shim: /usr/local/lib/lo-socket-shim.so is missing; LibreOffice cannot start in this sandbox" >&2; exit 127; }' \

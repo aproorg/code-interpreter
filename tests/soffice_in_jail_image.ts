@@ -25,25 +25,50 @@ writeFileSync(`${runtime}/.package-installed`, '');
 writeFileSync(`${runtime}/run`, '#!/bin/sh\nexec /bin/bash "$@"\n', { mode: 0o755 });
 
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
-const server = spawn('/sandbox_api/entrypoint.sh', [], {
-  env: {
-    ...process.env,
-    // Hosted Docker runners do not delegate cgroups. NsJail namespaces,
-    // per-job identities, seccomp and the supervisor filter remain enabled.
-    SANDBOX_USE_CGROUPV2: 'false',
-    SANDBOX_REQUIRE_EGRESS_MANIFEST: 'true',
-    SANDBOX_EXECUTION_MANIFEST_PUBLIC_KEY: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
-    SANDBOX_LOG_LEVEL: 'error',
-    // Several conversions share one job and the fd job needs room above 4096.
-    SANDBOX_RUN_TIMEOUT: '240000',
-    SANDBOX_RUN_CPU_TIME: '240000',
-    SANDBOX_OUTPUT_MAX_SIZE: '65536',
-    SANDBOX_MAX_OPEN_FILES: '8192',
-  },
-  stdio: ['ignore', 'inherit', 'inherit'],
-});
-const exited = once(server, 'exit');
 const base = 'http://127.0.0.1:2000/api/v2';
+
+// Production default limits apply unless a case passes its own environment.
+function startServer(extraEnvironment: Record<string, string> = {}) {
+  const child = spawn('/sandbox_api/entrypoint.sh', [], {
+    env: {
+      ...process.env,
+      // Hosted Docker runners do not delegate cgroups. NsJail namespaces,
+      // per-job identities, seccomp and the supervisor filter remain enabled.
+      SANDBOX_USE_CGROUPV2: 'false',
+      SANDBOX_REQUIRE_EGRESS_MANIFEST: 'true',
+      SANDBOX_EXECUTION_MANIFEST_PUBLIC_KEY: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+      SANDBOX_LOG_LEVEL: 'error',
+      // Several conversions share one job.
+      SANDBOX_RUN_TIMEOUT: '240000',
+      SANDBOX_RUN_CPU_TIME: '240000',
+      SANDBOX_OUTPUT_MAX_SIZE: '65536',
+      ...extraEnvironment,
+    },
+    stdio: ['ignore', 'inherit', 'inherit'],
+  });
+  return { child, exited: once(child, 'exit') };
+}
+type Server = ReturnType<typeof startServer>;
+
+async function waitUntilReady(running: Server) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    assert.equal(running.child.exitCode, null, 'guest entrypoint exited before API readiness');
+    const ready = await fetch(`${base}/health`, { signal: AbortSignal.timeout(1000) })
+      .then(response => response.ok).catch(() => false);
+    if (ready) return;
+    await Bun.sleep(100);
+  }
+  assert.fail('guest API did not become ready');
+}
+
+async function stopServer(running: Server) {
+  running.child.kill('SIGTERM');
+  const timer = setTimeout(() => running.child.kill('SIGKILL'), 5000);
+  await running.exited;
+  clearTimeout(timer);
+}
+
+let server = startServer();
 
 type JobResult = { code: number; stdout: string; stderr: string };
 let jobCounter = 0;
@@ -150,6 +175,10 @@ if (mode === 'plain') {
     socket: { args: [i32, i32, i32], returns: i32 },
     shutdown: { args: [i32, i32], returns: i32 },
     close: { args: [i32], returns: i32 },
+    close_range: { args: [FFIType.u32, FFIType.u32, i32], returns: i32 },
+    dup2: { args: [i32, i32], returns: i32 },
+    accept: { args: [i32, pointer, pointer], returns: i32 },
+    accept4: { args: [i32, pointer, pointer, i32], returns: i32 },
   }).symbols;
   if (mode === 'connect') {
     const beforeLinks = [...descriptors()].map((entry) => target(entry).replace(/\[\d+\]/, '')).filter((link) => link !== 'closed');
@@ -179,6 +208,38 @@ if (mode === 'plain') {
     say('reused ' + (reopened === reused));
     say('shutdown on reused ' + shim.shutdown(reopened, 0) + ' ' + errno());
   }
+  if (mode === 'reuse') {
+    const baseline = descriptors();
+    const newDescriptors = () => [...descriptors()].filter((entry) => !baseline.has(entry)).map(Number);
+    const partnerOf = (listener) => newDescriptors().find((entry) => entry !== listener);
+    const devNull = () => openSync('/dev/null', 'r');
+    const first = shim.socket(1, 1, 0);
+    const firstPartner = partnerOf(first);
+    shim.close_range(firstPartner, firstPartner, 0);
+    const swept = devNull();
+    say('swept number reused ' + (swept === firstPartner));
+    shim.close(first);
+    say('after close_range reuse ' + target(swept));
+    closeSync(swept);
+    const second = shim.socket(1, 1, 0);
+    const secondPartner = partnerOf(second);
+    const stand = devNull();
+    shim.dup2(stand, secondPartner);
+    shim.close(second);
+    say('after dup2 replace ' + target(secondPartner));
+    closeSync(secondPartner); closeSync(stand);
+    const third = shim.socket(1, 1, 0);
+    shim.close_range(third, third, 0);
+    say('listener swept leaves ' + newDescriptors().length);
+  }
+  if (mode === 'accept') {
+    const nonBlocking = shim.socket(1, 1 | 2048, 0);
+    say('accept nonblocking ' + shim.accept(nonBlocking, null, null) + ' ' + errno());
+    say('accept4 nonblocking ' + shim.accept4(nonBlocking, null, null, 0) + ' ' + errno());
+    const blocking = shim.socket(1, 1, 0);
+    shim.shutdown(blocking, 0);
+    say('accept after shutdown ' + shim.accept(blocking, null, null) + ' ' + errno());
+  }
   if (mode === 'limit') {
     const held = [];
     const fillBelow = (number) => { for (;;) { const next = openSync('/dev/null', 'r'); held.push(next); if (next >= number - 1) return; } };
@@ -199,15 +260,7 @@ if (mode === 'plain') {
 `;
 
 try {
-  let ready = false;
-  for (let attempt = 0; attempt < 100; attempt++) {
-    assert.equal(server.exitCode, null, 'guest entrypoint exited before API readiness');
-    ready = await fetch(`${base}/health`, { signal: AbortSignal.timeout(1000) })
-      .then(response => response.ok).catch(() => false);
-    if (ready) break;
-    await Bun.sleep(100);
-  }
-  assert(ready, 'guest API did not become ready');
+  await waitUntilReady(server);
 
   // Control: the real launcher without the shim must fail, which proves the ban is active.
   const control = await runJob(`${prelude}
@@ -298,12 +351,18 @@ echo "PDF exists: $([ -f bad.pdf ] && echo yes || echo no)"
   assert.match(closing.stdout, /^reused true$/m, `reopened descriptor must reuse the number: ${JSON.stringify(closing)}`);
   assert.match(closing.stdout, /^shutdown on reused -1 88$/m, `a reused number is a real fd, so shutdown gives ENOTSOCK: ${JSON.stringify(closing)}`);
 
-  // Fake descriptor table limit: 4095 is the last number it holds; a pipe end at 4096 or above is refused.
-  const limit = await runJob(`ulimit -n 8192; LD_PRELOAD=${shimPath} bun probe.ts limit`, [probeFile]);
-  assert.match(limit.stdout, /^pair at 4094 result 0 ends 4094,4095 leaked 2$/m, `ends 4094 and 4095 fit: ${JSON.stringify(limit)}`);
-  assert.match(limit.stdout, /^pair at 4095 result -1 errno 24 leaked 0$/m, `end 4096 does not fit, errno EMFILE, both ends closed: ${JSON.stringify(limit)}`);
-  assert.match(limit.stdout, /^pair at 4096 result -1 errno 24 leaked 0$/m, `ends above 4096 do not fit, both ends closed: ${JSON.stringify(limit)}`);
-  assert.match(limit.stdout, /^listener at limit -1 errno 24$/m, `a listener refuses too: ${JSON.stringify(limit)}`);
+  // A listener's write end closed outside close() must not be closed again when the listener goes.
+  const reuse = await runJob(`LD_PRELOAD=${shimPath} bun probe.ts reuse`, [probeFile]);
+  assert.match(reuse.stdout, /^swept number reused true$/m, `close_range frees the partner number for reuse: ${JSON.stringify(reuse)}`);
+  assert.match(reuse.stdout, /^after close_range reuse \/dev\/null$/m, `closing a listener must leave a reused partner number open: ${JSON.stringify(reuse)}`);
+  assert.match(reuse.stdout, /^after dup2 replace \/dev\/null$/m, `closing a listener must leave a dup2-replaced partner number open: ${JSON.stringify(reuse)}`);
+  assert.match(reuse.stdout, /^listener swept leaves 0$/m, `close_range over a listener must release its write end: ${JSON.stringify(reuse)}`);
+
+  // accept on a fake listener: non-blocking returns EAGAIN at once; blocking still wakes on shutdown.
+  const accepting = await runJob(`LD_PRELOAD=${shimPath} timeout 20 bun probe.ts accept`, [probeFile]);
+  assert.match(accepting.stdout, /^accept nonblocking -1 11$/m, `non-blocking accept must give EAGAIN, not block: ${JSON.stringify(accepting)}`);
+  assert.match(accepting.stdout, /^accept4 nonblocking -1 11$/m, `non-blocking accept4 must give EAGAIN, not block: ${JSON.stringify(accepting)}`);
+  assert.match(accepting.stdout, /^accept after shutdown -1 103$/m, `blocking accept after shutdown gives ECONNABORTED: ${JSON.stringify(accepting)}`);
 
   // FR-06: with the library gone, soffice prints one line naming it and exits 127.
   renameSync(shimPath, `${shimPath}.away`);
@@ -322,10 +381,19 @@ cat err.log
   } finally {
     renameSync(`${shimPath}.away`, shimPath);
   }
+
+  // Fake descriptor table limit: 4095 is the last number it holds; a pipe end at 4096 or above is refused.
+  // This is the only case that needs more open files than the production default allows.
+  await stopServer(server);
+  server = startServer({ SANDBOX_MAX_OPEN_FILES: '8192' });
+  await waitUntilReady(server);
+  const limit = await runJob(`ulimit -n 8192; LD_PRELOAD=${shimPath} bun probe.ts limit`, [probeFile]);
+  assert.match(limit.stdout, /^pair at 4094 result 0 ends 4094,4095 leaked 2$/m, `ends 4094 and 4095 fit: ${JSON.stringify(limit)}`);
+  assert.match(limit.stdout, /^pair at 4095 result -1 errno 24 leaked 0$/m, `end 4096 does not fit, errno EMFILE, both ends closed: ${JSON.stringify(limit)}`);
+  assert.match(limit.stdout, /^pair at 4096 result -1 errno 24 leaked 0$/m, `ends above 4096 do not fit, both ends closed: ${JSON.stringify(limit)}`);
+  assert.match(limit.stdout, /^listener at limit -1 errno 24$/m, `a listener refuses too: ${JSON.stringify(limit)}`);
+
   console.log('PASS: LibreOffice converts inside the shipped jail');
 } finally {
-  server.kill('SIGTERM');
-  const timer = setTimeout(() => server.kill('SIGKILL'), 5000);
-  await exited;
-  clearTimeout(timer);
+  await stopServer(server);
 }
