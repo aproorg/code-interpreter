@@ -52,4 +52,4 @@ jobs:
         with:
           bun-version: 1.4.4
       - name: Compare the rendered seccomp policy with upstream
-        run: scripts/apro-policy-unchanged.sh 4b41f3a 369337fa1
+        run: scripts/apro-policy-unchanged.sh c7bf37d69 c4ba504cc
