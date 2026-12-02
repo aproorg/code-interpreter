@@ -285,7 +285,7 @@ def _stub_path(path):
         if not any(p == m or p.startswith(m + "/") for m in _mounts):
             return None
         st = os.stat(p)
-        if stat.S_ISREG(st.st_mode) and (st.st_mode & 0o777) == 0 and st.st_size == 0:
+        if stat.S_ISREG(st.st_mode) and (st.st_mode & 0o777) == 0:
             return p
     except Exception:
         pass
@@ -349,6 +349,7 @@ async function writeExclusive(
     file: string,
     mode: number,
     fill?: (handle: fsp.FileHandle) => Promise<void>,
+    sparseSize?: number,
 ): Promise<void> {
     /* O_EXCL|O_NOFOLLOW: never reuse or follow anything already on disk. */
     const handle = await fsp.open(
@@ -361,6 +362,13 @@ async function writeExclusive(
     );
     try {
         if (fill) await fill(handle);
+        if (sparseSize) {
+            /* A declared size the filesystem cannot hold leaves an empty stub, not a failed run. */
+            await handle.truncate(sparseSize).catch(e => {
+                const code = (e as NodeJS.ErrnoException).code;
+                if (code !== 'ERR_OUT_OF_RANGE' && code !== 'EFBIG') throw e;
+            });
+        }
         await handle.chmod(mode);
     } finally {
         await handle.close();
@@ -440,7 +448,12 @@ export async function materializeRemoteMounts(
                         hashes,
                     });
                 } else {
-                    await writeExclusive(inside(tree, entry.path), 0o000);
+                    await writeExclusive(
+                        inside(tree, entry.path),
+                        0o000,
+                        undefined,
+                        entry.size,
+                    );
                 }
             }
         }

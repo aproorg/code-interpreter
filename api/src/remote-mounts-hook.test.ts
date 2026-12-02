@@ -33,7 +33,8 @@ beforeAll(() => {
     fs.writeFileSync(path.join(mount, 'sub', 'loaded.json'), '{"k": 3}', {
         mode: 0o444,
     });
-    fs.writeFileSync(path.join(mount, 'sub', 'stub.docx'), '', { mode: 0o000 });
+    fs.writeFileSync(path.join(mount, 'sub', 'stub.docx'), '', { mode: 0o600 });
+    fs.truncateSync(path.join(mount, 'sub', 'stub.docx'), 4096);
     fs.chmodSync(path.join(mount, 'sub', 'stub.docx'), 0o000);
 });
 
