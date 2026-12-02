@@ -98,6 +98,7 @@ import {
   BRIDGE_WORKSPACE_PROGRAMMATIC_MAX_INPUT_FILES,
 } from '../../../packages/code/src/protocol';
 import logger from '../logger';
+import { remoteMountsPresent } from './remote-mounts';
 import {
   type ExecutionState,
   type HistoryEntry,
@@ -1293,6 +1294,12 @@ router.post(
   const requestId = normalizeProgrammaticRequestId(rawRequestId);
   if (rawRequestId != null && requestId == null) {
     return res.status(400).json({ error: 'Invalid programmatic request ID' });
+  }
+  if (remoteMountsPresent(rawBody.remote_mounts)) {
+    return res.status(400).json({
+      error: 'invalid_remote_mounts',
+      message: 'remote_mounts is not supported on programmatic',
+    });
   }
   const requestedLanguage: unknown = rawBody.language ?? rawBody.lang;
   let bridgeWorkerId: string | undefined;
