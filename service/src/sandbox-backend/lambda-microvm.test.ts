@@ -18,6 +18,7 @@ import {
   setRedisForTests as setRegistryRedis,
   writeRuntimeSessionRecord,
 } from '../runtime-session/registry';
+import { inputCacheKey } from '../runtime-session/files';
 import { MemoryCheckpointStore, checkpointObjectKey, checkpointPrefixFor } from '../runtime-session/checkpoint-store';
 import {
   LambdaMicrovmSandboxBackend,
@@ -129,7 +130,7 @@ beforeAll(() => {
           await new Promise((resolve) => setTimeout(resolve, executeDelayMs));
         }
         if (stealSessionLockOnExecute) {
-          await mock.set('rtsx:lock:rt_session_1', 'stolen');
+          await mock.set('rtsx:lock:{rt_session_1}', 'stolen');
         }
         return new Response(JSON.stringify(executeResponseBody), {
           status: executeStatus,
@@ -289,11 +290,11 @@ describe('normalizeMicrovmEndpoint', () => {
 });
 
 describe('runtime session launch tokens', () => {
-  test('uses a deterministic launch namespace and stays within the AWS limit', () => {
+  test('salts every launch namespace seed and stays within the AWS limit', () => {
     const cfg = config();
     const seed = runtimeSessionLaunchGenerationSeed(cfg);
     expect(seed).toBeGreaterThanOrEqual(RUNTIME_SESSION_NAMESPACED_GENERATION_MIN);
-    expect(runtimeSessionLaunchGenerationSeed({ ...cfg, imageVersion: '4' })).not.toBe(seed);
+    expect(runtimeSessionLaunchGenerationSeed(cfg)).not.toBe(seed);
 
     const runtimeSessionId = `rt_${'a'.repeat(40)}`;
     const token = runtimeSessionLaunchClientToken(runtimeSessionId, Number.MAX_SAFE_INTEGER);
@@ -690,10 +691,7 @@ describe('LambdaMicrovmSandboxBackend session execution', () => {
      * (image builds stay hookless), so RunMicrovm carries no runHookPayload. */
     expect(runArgs.runHookPayload).toBeUndefined();
     expect(runArgs.idlePolicy?.autoResume).toBe(true);
-    expect(runArgs.clientToken).toBe(runtimeSessionLaunchClientToken(
-      'rt_session_1',
-      runtimeSessionLaunchGenerationSeed(config()),
-    ));
+    expect(runArgs.clientToken).toMatch(/^sess-rt_session_1-\d+$/);
     expect(runArgs.maximumDurationSeconds).toBe(28_800);
 
     const executeReq = captured.find((c) => c.path === '/api/v2/execute');
@@ -704,6 +702,7 @@ describe('LambdaMicrovmSandboxBackend session execution', () => {
     expect(record?.microvm_id).toBe([...fake.vms.keys()][0]);
     expect(record?.generation).toBeGreaterThanOrEqual(RUNTIME_SESSION_NAMESPACED_GENERATION_MIN);
     expect(record?.launch_client_token).toBe(runArgs.clientToken);
+    expect(runArgs.clientToken).toBe(runtimeSessionLaunchClientToken('rt_session_1', record?.generation as number));
   });
 
   test('replays a legacy recorded launch intent after the RunMicrovm response is lost', async () => {
@@ -728,7 +727,7 @@ describe('LambdaMicrovmSandboxBackend session execution', () => {
     });
     /* Model a worker that persisted its intent and whose RunMicrovm reached AWS,
      * but died before it could record the returned MicroVM id. */
-    await mock.set('rtsx:gen:rt_session_1', '7');
+    await mock.set('rtsx:gen:{rt_session_1}', '7');
     const lock = await acquireRuntimeSessionLock('rt_session_1', 60_000);
     expect(lock).not.toBeNull();
     await writeRuntimeSessionRecord({
@@ -861,7 +860,7 @@ describe('LambdaMicrovmSandboxBackend session execution', () => {
      * volatile registry (including its generation counter) is lost, while the
      * provider retains its client-token idempotency history. */
     await fake.terminateMicrovm(firstVmId);
-    await mock.del('rtsx:sess:rt_session_1', 'rtsx:gen:rt_session_1');
+    await mock.del('rtsx:sess:{rt_session_1}', 'rtsx:gen:{rt_session_1}');
 
     await expect(
       makeBackend(fake, { imageVersion: '4' }).execute(request(), sessionContext()),
@@ -873,6 +872,53 @@ describe('LambdaMicrovmSandboxBackend session execution', () => {
     expect(secondToken).not.toBe(firstToken);
     expect(secondToken?.length).toBeLessThanOrEqual(128);
     expect((await readRuntimeSessionRecord('rt_session_1'))?.image_version).toBe('4');
+  });
+
+  test('never reissues a launch token after registry loss on an unchanged config', async () => {
+    const fake = fakeClient();
+    await makeBackend(fake).execute(request(), sessionContext());
+    const firstToken = (fake.callsFor('runMicrovm')[0].args as { clientToken?: string }).clientToken;
+
+    /* The rtsx:gen counter expires after an idle night while AWS still
+     * remembers the token and rejects its reuse ("The provided clientToken was
+     * used with different request parameters"), even for an identical body.
+     * A relaunch on the same config must therefore never resend the token. */
+    await fake.terminateMicrovm([...fake.vms.keys()][0]);
+    await mock.del('rtsx:sess:{rt_session_1}', 'rtsx:gen:{rt_session_1}');
+
+    const second = await makeBackend(fake).execute(request(), sessionContext())
+      .catch((error: unknown) => error);
+    const secondToken = (fake.callsFor('runMicrovm')[1].args as { clientToken?: string }).clientToken;
+    expect(secondToken).not.toBe(firstToken);
+    expect(second).toEqual(EXECUTE_RESPONSE);
+  });
+
+  test('stops replaying a PENDING token that AWS rejected as reused', async () => {
+    const fake = fakeClient();
+    /* An ambiguous failure persists the PENDING intent and its token. */
+    fake.failNext('runMicrovm', new LambdaMicrovmApiError('other', 'RunMicrovm', 'connection lost'));
+    await expect(makeBackend(fake).execute(request(), sessionContext())).rejects.toMatchObject({
+      code: 'MICROVM_LAUNCH_FAILED',
+    });
+    const poisoned = (await readRuntimeSessionRecord('rt_session_1'))?.launch_client_token;
+    expect(poisoned).toBeDefined();
+
+    fake.failNext('runMicrovm', new LambdaMicrovmApiError(
+      'validation',
+      'RunMicrovm',
+      'The provided clientToken was used with different request parameters.',
+    ));
+    await expect(makeBackend(fake).execute(request(), sessionContext())).rejects.toMatchObject({
+      code: 'MICROVM_LAUNCH_FAILED',
+    });
+
+    await expect(makeBackend(fake).execute(request(), sessionContext()))
+      .resolves.toEqual(EXECUTE_RESPONSE);
+    const tokens = fake.callsFor('runMicrovm')
+      .map(call => (call.args as { clientToken?: string }).clientToken);
+    expect(tokens).toHaveLength(3);
+    expect(tokens.slice(0, 2)).toEqual([poisoned, poisoned]);
+    expect(tokens[2]).not.toBe(poisoned);
   });
 
   test('does not replay a persisted token when the exact connector request changed', async () => {
@@ -1153,6 +1199,25 @@ describe('LambdaMicrovmSandboxBackend session execution', () => {
     const untarred = zlib.gunzipSync(lastSessionFilesBody!).toString('latin1');
     expect(untarred).toMatch(/[0-9a-f]{64}/);
     expect(untarred).not.toContain('inputs/data.csv');
+  });
+
+  test('probes loaded remote-mount refs exactly like files[] refs (stubs are not delivered)', async () => {
+    const fake = fakeClient();
+    const backend = makeBackend(fake);
+    const req = request();
+    req.body.remote_mounts = [{
+      path: '/mnt/google-drive',
+      entries: [
+        { path: 'a.csv', type: 'file', file: { id: 'file_2', storage_session_id: 'sess_store_2', name: 'a.csv' } },
+        { path: 'stub.docx', type: 'file', size: 5 },
+      ],
+    }];
+    await backend.execute(req, sessionContext());
+
+    expect(lastProbedRefs.map((r) => r.cache_key)).toEqual([
+      inputCacheKey('sess_store_1', 'file_1'),
+      inputCacheKey('sess_store_2', 'file_2'),
+    ]);
   });
 
   test('a second execution pushes nothing when the VM already holds the object', async () => {
@@ -1439,7 +1504,7 @@ describe('LambdaMicrovmSandboxBackend session execution', () => {
     const fake = fakeClient();
     const backend = makeBackend(fake);
     onExecute = async () => {
-      await mock.del('rtsx:sess:rt_session_1');
+      await mock.del('rtsx:sess:{rt_session_1}');
     };
 
     try {
@@ -1680,7 +1745,7 @@ describe('LambdaMicrovmSandboxBackend auto-checkpoint', () => {
     const originalGet = redisWithGet.get.bind(mock);
     let failSessionRead = false;
     redisWithGet.get = async (key: string): Promise<string | null> => {
-      if (failSessionRead && key === 'rtsx:sess:rt_ckpt_1') {
+      if (failSessionRead && key === 'rtsx:sess:{rt_ckpt_1}') {
         throw new Error('registry read unavailable');
       }
       return originalGet(key);

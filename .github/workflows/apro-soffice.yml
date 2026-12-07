@@ -1,0 +1,55 @@
+# Fork-owned: proves LibreOffice runs inside the shipped jail on both CPU types
+# and that the fork leaves the upstream jail policy untouched. Kept apart from
+# ci.yml so upstream syncs never conflict with it.
+name: LibreOffice in the jail
+
+on:
+  push:
+    # The sync PR is opened by the GitHub Actions bot, whose events don't
+    # trigger pull_request workflows; the push runs satisfy the PR's checks.
+    branches: [main, 'sync/**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apro-soffice-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  soffice-in-jail:
+    name: LibreOffice in jail (${{ matrix.architecture }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            architecture: amd64
+          - runner: ubuntu-24.04-arm
+            architecture: arm64
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - name: Build the production guest rootfs
+        run: docker build --target sandbox-build -t soffice-jail-test -f api/Dockerfile .
+      - name: Convert office files inside the jail
+        run: |
+          docker run --rm --privileged --network none \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/work,readonly" \
+            --entrypoint bun soffice-jail-test /work/tests/soffice_in_jail_image.ts
+
+  jail-policy-unchanged:
+    name: Jail policy matches upstream
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+      - name: Compare the rendered seccomp policy with upstream
+        run: scripts/apro-policy-unchanged.sh c7bf37d69 c62becb
