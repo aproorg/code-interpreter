@@ -275,6 +275,8 @@ interface ExecuteOptions {
   maxOpenFiles?: number;
   /** Drop --rlimit_as (picture jail: V8 reserves more address space than the job cap; RAM stays cgroup-capped). */
   unlimitedAddressSpace?: boolean;
+  /** --rlimit_nproc for this run (threads count); default config.max_process_count. */
+  maxProcesses?: number;
 }
 
 export async function execute(opts: ExecuteOptions, setupGate: NsJailSetupGate = defaultNsJailSetupGate): Promise<NsJailResult> {
@@ -296,6 +298,7 @@ export async function execute(opts: ExecuteOptions, setupGate: NsJailSetupGate =
     seccompPolicy,
     maxOpenFiles,
     unlimitedAddressSpace,
+    maxProcesses,
   } = opts;
   const logId = nanoid();
   const logPath = `/tmp/nsjail-${logId}.log`;
@@ -317,6 +320,7 @@ export async function execute(opts: ExecuteOptions, setupGate: NsJailSetupGate =
     seccompPolicy,
     maxOpenFiles,
     unlimitedAddressSpace,
+    maxProcesses,
   });
 
   const startTime = Date.now();
@@ -707,6 +711,8 @@ interface BuildArgsOptions {
   maxOpenFiles?: number;
   /** Drop --rlimit_as (picture jail: V8 reserves more address space than the job cap; RAM stays cgroup-capped). */
   unlimitedAddressSpace?: boolean;
+  /** --rlimit_nproc for this run (threads count); default config.max_process_count. */
+  maxProcesses?: number;
 }
 
 export function buildArgs(opts: BuildArgsOptions): string[] {
@@ -724,6 +730,7 @@ export function buildArgs(opts: BuildArgsOptions): string[] {
     seccompPolicy,
     maxOpenFiles,
     unlimitedAddressSpace,
+    maxProcesses,
   } = opts;
 
   const timeoutSecs = Math.max(1, Math.ceil(timeout / 1000));
@@ -765,7 +772,7 @@ export function buildArgs(opts: BuildArgsOptions): string[] {
     '--rlimit_as', unlimitedAddressSpace === true ? 'inf' : String(config.rlimit_as),
     '--rlimit_fsize', String(config.rlimit_fsize),
     '--rlimit_nofile', String(maxOpenFiles ?? config.max_open_files),
-    '--rlimit_nproc', String(config.max_process_count),
+    '--rlimit_nproc', String(maxProcesses ?? config.max_process_count),
     '--rlimit_core', '0',
     '--rlimit_cpu', String(timeoutSecs),
     '--rlimit_stack', 'soft',
