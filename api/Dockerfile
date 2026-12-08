@@ -110,6 +110,14 @@ COPY javascript-packages.txt /javascript-packages.txt
 RUN chmod +x /package-init.sh && FORCE_REBUILD=true /package-init.sh
 
 # ============================================================================
+# App kit for Live Artifact projects (`la-build`): pinned React and TypeScript,
+# installed here so the sandbox builds offline. Inputs: app-kit/package.json + bun.lock.
+# ============================================================================
+FROM oven/bun:1.4.4-debian AS app-kit-builder
+COPY app-kit/package.json app-kit/bun.lock app-kit/live.d.ts /pkgs/app-kit/
+RUN cd /pkgs/app-kit && bun install --frozen-lockfile && rm -rf /root/.bun/install/cache
+
+# ============================================================================
 # Stage 2: Build sandbox rootfs
 # ============================================================================
 FROM oven/bun:1.4.4-debian AS sandbox-build
@@ -233,7 +241,8 @@ RUN rm -f /usr/bin/nsenter /usr/bin/unshare /usr/bin/chroot /usr/sbin/chroot \
 COPY api/src/entrypoint.sh ./entrypoint.sh
 COPY api/src/guest-dns.sh ./guest-dns.sh
 COPY api/src/hosted-app-launcher.sh /usr/local/bin/codeapi-hosted-app-launcher
-RUN chmod +x ./entrypoint.sh /usr/local/bin/codeapi-hosted-app-launcher
+COPY app-kit/la-build /usr/local/bin/la-build
+RUN chmod +x ./entrypoint.sh /usr/local/bin/codeapi-hosted-app-launcher /usr/local/bin/la-build
 
 # ============================================================================
 # Stage 2b: AWS Lambda MicroVM container base image
@@ -248,6 +257,7 @@ RUN chmod +x ./entrypoint.sh /usr/local/bin/codeapi-hosted-app-launcher
 FROM sandbox-build AS lambda-microvm-runner
 
 COPY --from=package-builder /pkgs /pkgs
+COPY --from=app-kit-builder /pkgs/app-kit /pkgs/app-kit
 
 ENV PORT=8080 \
     SANDBOX_PACKAGES_DIRECTORY=/pkgs \
@@ -350,6 +360,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=sandbox-build / /sandbox-rootfs/
 COPY --from=package-builder /pkgs /sandbox-rootfs/pkgs
+COPY --from=app-kit-builder /pkgs/app-kit /sandbox-rootfs/pkgs/app-kit
 COPY docker/build-rootfs-image.sh /usr/local/bin/build-rootfs-image.sh
 
 RUN sed -i '/^cgroup_mem_swap_max/d' /sandbox-rootfs/sandbox_api/config/sandbox.cfg \
