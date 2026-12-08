@@ -179,6 +179,7 @@ describe('takePicture', () => {
     expect(o.baseConfigPath).toBe(path.join(path.dirname(config.nsjail_config), 'picture.cfg'));
     expect(o.seccompPolicy).toBe(PICTURE_SECCOMP_POLICY);
     expect(o.maxOpenFiles).toBe(1024);
+    expect(o.unlimitedAddressSpace).toBe(true);
     expect(o.timeout).toBe(30_000);
     expect(o.memoryLimit).toBe(123456789);
     expect(o.identity).toBe(identity);
