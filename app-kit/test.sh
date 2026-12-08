@@ -22,6 +22,8 @@ check() { # name, output, then grep patterns that must all match (a leading ! me
   echo "ok $name"
 }
 check "good builds" "$(run good)" "la-build: ok"
+check "page stamped with the source fingerprint" "$(run good '&& cat /mnt/data/app/dist/index.html')" \
+  '<meta name="la-source" content="a1e6e35c8ebc47911df2471b380246130ae3ec488243f189ab2ae689db798349">'
 check "badcall fails the type check" "$(run badcall)" "TS2554"
 check "syntax fails" "$(run syntax)" "TS17008"
 check "good page pictured with no errors" "$(run good '&& la-shot')" "la-shot: no errors"
