@@ -273,6 +273,8 @@ interface ExecuteOptions {
   baseConfigPath?: string;
   seccompPolicy?: string;
   maxOpenFiles?: number;
+  /** Drop --rlimit_as (picture jail: V8 reserves more address space than the job cap; RAM stays cgroup-capped). */
+  unlimitedAddressSpace?: boolean;
 }
 
 export async function execute(opts: ExecuteOptions, setupGate: NsJailSetupGate = defaultNsJailSetupGate): Promise<NsJailResult> {
@@ -293,6 +295,7 @@ export async function execute(opts: ExecuteOptions, setupGate: NsJailSetupGate =
     baseConfigPath,
     seccompPolicy,
     maxOpenFiles,
+    unlimitedAddressSpace,
   } = opts;
   const logId = nanoid();
   const logPath = `/tmp/nsjail-${logId}.log`;
@@ -313,6 +316,7 @@ export async function execute(opts: ExecuteOptions, setupGate: NsJailSetupGate =
     enableToolCallPipes,
     seccompPolicy,
     maxOpenFiles,
+    unlimitedAddressSpace,
   });
 
   const startTime = Date.now();
@@ -701,6 +705,8 @@ interface BuildArgsOptions {
   enableToolCallPipes?: boolean;
   seccompPolicy?: string;
   maxOpenFiles?: number;
+  /** Drop --rlimit_as (picture jail: V8 reserves more address space than the job cap; RAM stays cgroup-capped). */
+  unlimitedAddressSpace?: boolean;
 }
 
 export function buildArgs(opts: BuildArgsOptions): string[] {
@@ -717,6 +723,7 @@ export function buildArgs(opts: BuildArgsOptions): string[] {
     enableToolCallPipes,
     seccompPolicy,
     maxOpenFiles,
+    unlimitedAddressSpace,
   } = opts;
 
   const timeoutSecs = Math.max(1, Math.ceil(timeout / 1000));
@@ -755,7 +762,7 @@ export function buildArgs(opts: BuildArgsOptions): string[] {
 
   args.push(
     '--time_limit', String(timeoutSecs),
-    '--rlimit_as', String(config.rlimit_as),
+    '--rlimit_as', unlimitedAddressSpace === true ? 'inf' : String(config.rlimit_as),
     '--rlimit_fsize', String(config.rlimit_fsize),
     '--rlimit_nofile', String(maxOpenFiles ?? config.max_open_files),
     '--rlimit_nproc', String(config.max_process_count),
