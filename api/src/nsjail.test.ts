@@ -33,6 +33,17 @@ function seccompPolicy(): string {
 }
 
 describe('NsJail args', () => {
+  // catches: the picture jail keeping the job's address-space cap (V8 reserves far more than 16 GB and Chrome
+  // traps), or the job jail losing its cap. Real memory stays capped by the memory cgroup in both.
+  test('only a run that asks for it drops the address-space cap', () => {
+    const base = {
+      logPath: '/tmp/nsjail-test.log', pkgdir: '/pkgs/bash/5.2.0', timeout: 1000, memoryLimit: -1, envVars: {},
+      command: ['/bin/true'], identity: { slot: 0, uid: 65534, gid: 65534, perJobUid: false },
+    };
+    expect(valueAfter(buildArgs(base), '--rlimit_as')).toBe(String(config.rlimit_as));
+    expect(valueAfter(buildArgs({ ...base, unlimitedAddressSpace: true }), '--rlimit_as')).toBe('inf');
+  });
+
   test('passes dynamic per-job UID/GID mappings', () => {
     const args = buildArgs({
       logPath: '/tmp/nsjail-test.log',

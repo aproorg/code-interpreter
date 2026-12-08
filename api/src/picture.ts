@@ -154,6 +154,7 @@ async function photograph(
         baseConfigPath: path.join(path.dirname(config.nsjail_config), 'picture.cfg'),
         seccompPolicy: PICTURE_SECCOMP_POLICY,
         maxOpenFiles: MAX_OPEN_FILES,
+        unlimitedAddressSpace: true,
       });
     } catch (err) {
       logger.warn({ err }, 'picture jail failed to start');
