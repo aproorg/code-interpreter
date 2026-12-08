@@ -180,6 +180,7 @@ describe('takePicture', () => {
     expect(o.seccompPolicy).toBe(PICTURE_SECCOMP_POLICY);
     expect(o.maxOpenFiles).toBe(1024);
     expect(o.unlimitedAddressSpace).toBe(true);
+    expect(o.maxProcesses).toBe(256);
     expect(o.timeout).toBe(30_000);
     expect(o.memoryLimit).toBe(123456789);
     expect(o.identity).toBe(identity);

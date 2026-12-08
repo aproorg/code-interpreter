@@ -35,6 +35,8 @@ const IN_DIR = '/mnt/in';
 const SHOT_IN_APP = '/mnt/data/app/dist/shot.png';
 const TIME_LIMIT_MS = 30_000;
 const MAX_OPEN_FILES = 1024;
+/** Chrome's threads count against RLIMIT_NPROC; 64 (the job cap) fails pthread_create. */
+const MAX_PROCESSES = 256;
 const MIN_SIDE = 200;
 const MAX_SIDE = 4000;
 const MAX_REQUEST_BYTES = 1024;
@@ -155,6 +157,7 @@ async function photograph(
         seccompPolicy: PICTURE_SECCOMP_POLICY,
         maxOpenFiles: MAX_OPEN_FILES,
         unlimitedAddressSpace: true,
+        maxProcesses: MAX_PROCESSES,
       });
     } catch (err) {
       logger.warn({ err }, 'picture jail failed to start');
