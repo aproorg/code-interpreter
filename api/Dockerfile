@@ -138,6 +138,7 @@ RUN apt-get update && \
     poppler-utils \
     fonts-dejavu \
     fonts-liberation \
+    chromium-headless-shell \
     libnl-route-3-200 \
     libprotobuf32 \
     libffi8 \
@@ -241,8 +242,8 @@ RUN rm -f /usr/bin/nsenter /usr/bin/unshare /usr/bin/chroot /usr/sbin/chroot \
 COPY api/src/entrypoint.sh ./entrypoint.sh
 COPY api/src/guest-dns.sh ./guest-dns.sh
 COPY api/src/hosted-app-launcher.sh /usr/local/bin/codeapi-hosted-app-launcher
-COPY app-kit/la-build /usr/local/bin/la-build
-RUN chmod +x ./entrypoint.sh /usr/local/bin/codeapi-hosted-app-launcher /usr/local/bin/la-build
+COPY app-kit/la-build app-kit/la-shot /usr/local/bin/
+RUN chmod +x ./entrypoint.sh /usr/local/bin/codeapi-hosted-app-launcher /usr/local/bin/la-build /usr/local/bin/la-shot
 
 # ============================================================================
 # Stage 2b: AWS Lambda MicroVM container base image
