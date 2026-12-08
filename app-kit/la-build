@@ -1,0 +1,51 @@
+#!/usr/bin/env bun
+// la-build: type-check and bundle a Live Artifact project into one dist/index.html, offline.
+// Usage: la-build [project dir, default /mnt/data/app]. Entry: src/main.tsx (or main.ts/main.jsx/main.js).
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const KIT = process.env.LA_KIT ?? "/pkgs/app-kit";
+const MAX_PAGE = 1024 * 1024;
+const dir = process.argv[2] ?? "/mnt/data/app";
+const fail = (msg: string): never => { console.error(`la-build: ${msg}`); process.exit(1); };
+
+if (!existsSync(dir)) fail(`no project at ${dir}`);
+const entry = ["src/main.tsx", "src/main.ts", "src/main.jsx", "src/main.js"].map((f) => join(dir, f)).find(existsSync);
+if (!entry) fail(`no entry: write ${dir}/src/main.tsx`);
+const nm = join(dir, "node_modules");
+if (!existsSync(nm)) symlinkSync(join(KIT, "node_modules"), nm);
+
+// 1. Type check (catches a wrong page-power call before the page ships).
+const tsc = Bun.spawnSync([process.execPath, join(KIT, "node_modules/typescript/bin/tsc"),
+  "--noEmit", "--strict", "--skipLibCheck", "--jsx", "react-jsx", "--target", "es2022", "--module", "esnext",
+  "--moduleResolution", "bundler", "--lib", "es2022,dom,dom.iterable", "--allowImportingTsExtensions",
+  "--types", "react,react-dom", "--typeRoots", join(KIT, "node_modules/@types"),
+  "--pretty", "false", entry!, join(KIT, "live.d.ts")], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+if (tsc.exitCode !== 0) {
+  process.stderr.write(tsc.stdout.toString() + tsc.stderr.toString());
+  fail("type check failed; fix the errors above and run la-build again");
+}
+
+// 2. Bundle.
+const out = await Bun.build({ entrypoints: [entry!], target: "browser", minify: true,
+  define: { "process.env.NODE_ENV": '"production"' } });
+if (!out.success) {
+  for (const log of out.logs) console.error(String(log));
+  fail("bundle failed");
+}
+let js = "", css = "";
+for (const a of out.outputs) {
+  if (a.path.endsWith(".js")) js += await a.text();
+  else if (a.path.endsWith(".css")) css += await a.text();
+  else fail(`unsupported asset ${a.path}: import images as data or use plain CSS`);
+}
+
+// 3. One HTML file. `</script` and `</style` inside the code would close the tag early.
+const title = existsSync(join(dir, "title.txt")) ? readFileSync(join(dir, "title.txt"), "utf8").trim() : "Live Artifact";
+const esc = (s: string) => s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]!);
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><style>${css.replace(/<\/style/gi, "<\\/style")}</style></head><body><div id="root"></div><script type="module">${js.replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
+const size = Buffer.byteLength(html);
+if (size > MAX_PAGE) fail(`page is ${size} bytes, over ${MAX_PAGE}; trim libraries or data`);
+mkdirSync(join(dir, "dist"), { recursive: true });
+writeFileSync(join(dir, "dist/index.html"), html);
+console.log(`la-build: ok ${join(dir, "dist/index.html")} ${size} bytes`);
