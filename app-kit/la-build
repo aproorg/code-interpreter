@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 // la-build: type-check and bundle a Live Artifact project into one dist/index.html, offline.
 // Usage: la-build [project dir, default /mnt/data/app]. Entry: src/main.tsx (or main.ts/main.jsx/main.js).
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const KIT = process.env.LA_KIT ?? "/pkgs/app-kit";
@@ -14,6 +15,30 @@ const entry = ["src/main.tsx", "src/main.ts", "src/main.jsx", "src/main.js"].map
 if (!entry) fail(`no entry: write ${dir}/src/main.tsx`);
 const nm = join(dir, "node_modules");
 if (!existsSync(nm)) symlinkSync(join(KIT, "node_modules"), nm);
+// A failed build leaves no page behind, so an old page can never be saved as if it were new.
+rmSync(join(dir, "dist/index.html"), { force: true });
+
+// Source fingerprint, stamped into the page. The server computes the same over the files it saves and refuses
+// a page whose stamp differs (a source changed after this build). Files: every regular file under the project
+// except top-level dist/ and any node_modules; sorted by path (bytes); each as "path\nlength\n" then the bytes.
+function sourceFiles(root: string, rel = ""): string[] {
+  const out: string[] = [];
+  for (const name of readdirSync(join(root, rel))) {
+    const path = rel ? `${rel}/${name}` : name;
+    if ((rel === "" && name === "dist") || name === "node_modules") continue;
+    const st = lstatSync(join(root, path));
+    if (st.isDirectory()) out.push(...sourceFiles(root, path));
+    else if (st.isFile()) out.push(path);
+  }
+  return out;
+}
+const fingerprint = createHash("sha256");
+for (const path of sourceFiles(dir).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))) {
+  const bytes = readFileSync(join(dir, path));
+  fingerprint.update(`${path}\n${bytes.length}\n`);
+  fingerprint.update(bytes);
+}
+const stamp = fingerprint.digest("hex");
 
 // 1. Type check (catches a wrong page-power call before the page ships).
 const tsc = Bun.spawnSync([process.execPath, join(KIT, "node_modules/typescript/bin/tsc"),
@@ -43,7 +68,7 @@ for (const a of out.outputs) {
 // 3. One HTML file. `</script` and `</style` inside the code would close the tag early.
 const title = existsSync(join(dir, "title.txt")) ? readFileSync(join(dir, "title.txt"), "utf8").trim() : "Live Artifact";
 const esc = (s: string) => s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]!);
-const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><style>${css.replace(/<\/style/gi, "<\\/style")}</style></head><body><div id="root"></div><script type="module">${js.replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="la-source" content="${stamp}"><title>${esc(title)}</title><style>${css.replace(/<\/style/gi, "<\\/style")}</style></head><body><div id="root"></div><script type="module">${js.replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
 const size = Buffer.byteLength(html);
 if (size > MAX_PAGE) fail(`page is ${size} bytes, over ${MAX_PAGE}; trim libraries or data`);
 mkdirSync(join(dir, "dist"), { recursive: true });
