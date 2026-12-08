@@ -40,14 +40,13 @@ for (const path of sourceFiles(dir).sort((a, b) => Buffer.compare(Buffer.from(a)
 }
 const stamp = fingerprint.digest("hex");
 
-// 1. Type check (catches a wrong page-power call before the page ships).
+// 1. Type check (catches a wrong page-power call before the page ships). No pipes: the job jail denies socketpair.
 const tsc = Bun.spawnSync([process.execPath, join(KIT, "node_modules/typescript/bin/tsc"),
   "--noEmit", "--strict", "--skipLibCheck", "--jsx", "react-jsx", "--target", "es2022", "--module", "esnext",
   "--moduleResolution", "bundler", "--lib", "es2022,dom,dom.iterable", "--allowImportingTsExtensions",
   "--types", "react,react-dom", "--typeRoots", join(KIT, "node_modules/@types"),
-  "--pretty", "false", entry!, join(KIT, "live.d.ts")], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+  "--pretty", "false", entry!, join(KIT, "live.d.ts")], { cwd: dir, stdin: "ignore", stdout: "inherit", stderr: "inherit" });
 if (tsc.exitCode !== 0) {
-  process.stderr.write(tsc.stdout.toString() + tsc.stderr.toString());
   fail("type check failed; fix the errors above and run la-build again");
 }
 

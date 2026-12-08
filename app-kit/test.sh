@@ -6,8 +6,8 @@ set -e
 docker buildx build -q --target app-kit-builder -f api/Dockerfile -t app-kit-test --load . >/dev/null
 printf 'FROM app-kit-test\nRUN apt-get update && apt-get install -y --no-install-recommends chromium-headless-shell fonts-dejavu && rm -rf /var/lib/apt/lists/*\n' \
   | docker build -q -t app-kit-shot-test - >/dev/null
-run() { # fixture, then extra commands after la-build
-  docker run --rm --network none --read-only --tmpfs /tmp --tmpfs /mnt/data:rw,noexec \
+run() { # fixture, then extra commands after la-build; DOCKER_OPTS adds docker run options
+  docker run --rm $DOCKER_OPTS --network none --read-only --tmpfs /tmp --tmpfs /mnt/data:rw,noexec \
     -v "$PWD/app-kit/la-build:/usr/local/bin/la-build:ro" -v "$PWD/app-kit/la-shot:/usr/local/bin/la-shot:ro" \
     -v "$PWD/app-kit/fixtures/$1:/src:ro" app-kit-shot-test sh -c "cp -r /src /mnt/data/app && la-build $2" 2>&1 || true
 }
@@ -30,3 +30,13 @@ check "good page pictured with no errors" "$(run good '&& la-shot')" "la-shot: n
 check "errors reported and network blocked" "$(run shoterr '&& la-shot')" "Uncaught Error: thrown on purpose" \
   "console.error: broken on purpose" "network blocked" "!NETWORK REACHED" "la-shot: 2 error"
 check "canned MCP data used" "$(run mcpdata '&& la-shot')" "la-shot: no errors" "!no canned answer"
+check "la-build works when the jail denies socketpair" \
+  "$(DOCKER_OPTS="--security-opt seccomp=$PWD/app-kit/fixtures/no-socketpair.json" run good)" "la-build: ok"
+check "la-build still shows type errors when socketpair is denied" \
+  "$(DOCKER_OPTS="--security-opt seccomp=$PWD/app-kit/fixtures/no-socketpair.json" run badcall)" "TS2554" "type check failed"
+check "in a job la-shot files a request and runs no Chrome" \
+  "$(run good '&& SANDBOX_LANGUAGE=bash la-shot && cat /mnt/data/app/dist/.la-shot/request.json && ls /mnt/data/app/dist | tr "\\n" " "')" \
+  "la-shot: picture requested" '{"width":1280,"height":800}' "index.html $" "!NETWORK"
+check "in a job la-shot passes the size and leaves no old picture" \
+  "$(run good '&& touch /mnt/data/app/dist/shot.png && SANDBOX_LANGUAGE=bash la-shot --width 900 --height 600 && cat /mnt/data/app/dist/.la-shot/request.json && ls /mnt/data/app/dist/.la-shot | tr "\\n" " " && ls /mnt/data/app/dist | tr "\\n" " "')" \
+  '{"width":900,"height":600}' "index.html request.json index.html $"
