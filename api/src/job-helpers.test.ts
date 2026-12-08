@@ -7,6 +7,7 @@ import {
   isNormalizedObjectForSession,
   markerConflictsWithExplicitFile,
   aggregateBashExtras,
+  withAppKit,
   ensureNodeModulesSymlink,
   isHiddenDirectory,
   inputsLiveUnder,
@@ -16,6 +17,7 @@ import {
 import type { Runtime } from './runtime';
 import type { TFile } from './job';
 import * as semver from 'semver';
+import { config } from './config';
 
 /**
  * Unit tests for the pure helpers extracted from job.ts during the flattening
@@ -329,6 +331,27 @@ describe('markerConflictsWithExplicitFile', () => {
       markerConflictsWithExplicitFile('foobar/.dirkeep', ['foo']),
     ).toBe(false);
   });
+});
+
+describe('withAppKit', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pkgs-'));
+  const saved = config.packages_directory;
+  const withDir = (fn: () => void) => {
+    config.packages_directory = root;
+    try { fn(); } finally { config.packages_directory = saved; }
+  };
+
+  it('adds <packages>/app-kit when it exists, keeping the other dirs first', () => withDir(() => {
+    fs.mkdirSync(path.join(root, 'app-kit'), { recursive: true });
+    expect(withAppKit(['/pkg/node'])).toEqual(['/pkg/node', path.join(root, 'app-kit')]);
+    expect(withAppKit(undefined)).toEqual([path.join(root, 'app-kit')]);
+    fs.rmSync(path.join(root, 'app-kit'), { recursive: true });
+  }));
+
+  it('leaves the list (and undefined) alone when there is no app-kit', () => withDir(() => {
+    expect(withAppKit(['/pkg/node'])).toEqual(['/pkg/node']);
+    expect(withAppKit(undefined)).toBeUndefined();
+  }));
 });
 
 describe('aggregateBashExtras', () => {
