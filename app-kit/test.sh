@@ -9,7 +9,7 @@ printf 'FROM app-kit-test\nRUN apt-get update && apt-get install -y --no-install
 run() { # fixture, then extra commands after la-build; DOCKER_OPTS adds docker run options
   docker run --rm $DOCKER_OPTS --network none --read-only --tmpfs /tmp --tmpfs /mnt/data:rw,noexec \
     -v "$PWD/app-kit/la-build:/usr/local/bin/la-build:ro" -v "$PWD/app-kit/la-shot:/usr/local/bin/la-shot:ro" \
-    -v "$PWD/app-kit/fixtures/$1:/src:ro" app-kit-shot-test sh -c "cp -r /src /mnt/data/app && la-build $2" 2>&1 || true
+    -v "$PWD/app-kit/fixtures/$1:/src:ro" app-kit-shot-test sh -c "cp -r /src /mnt/data/app && cd ${RUN_CWD:-/} && la-build $2" 2>&1 || true
 }
 check() { # name, output, then grep patterns that must all match (a leading ! means must not match)
   name=$1; out=$2; shift 2
@@ -24,6 +24,7 @@ check() { # name, output, then grep patterns that must all match (a leading ! me
 check "good builds" "$(run good)" "la-build: ok"
 check "page stamped with the source fingerprint" "$(run good '&& cat /mnt/data/app/dist/index.html')" \
   '<meta name="la-source" content="a1e6e35c8ebc47911df2471b380246130ae3ec488243f189ab2ae689db798349">'
+check "first build run from inside the project (bun caches the folder at start)" "$(RUN_CWD=/mnt/data/app run good)" "la-build: ok"
 check "badcall fails the type check" "$(run badcall)" "TS2554"
 check "syntax fails" "$(run syntax)" "TS17008"
 check "good page pictured with no errors" "$(run good '&& la-shot')" "la-shot: no errors"

@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env -S bun --no-install
 // la-build: type-check and bundle a Live Artifact project into one dist/index.html, offline.
 // Usage: la-build [project dir, default /mnt/data/app]. Entry: src/main.tsx (or main.ts/main.jsx/main.js).
 import { createHash } from "node:crypto";
@@ -14,7 +14,13 @@ if (!existsSync(dir)) fail(`no project at ${dir}`);
 const entry = ["src/main.tsx", "src/main.ts", "src/main.jsx", "src/main.js"].map((f) => join(dir, f)).find(existsSync);
 if (!entry) fail(`no entry: write ${dir}/src/main.tsx`);
 const nm = join(dir, "node_modules");
-if (!existsSync(nm)) symlinkSync(join(KIT, "node_modules"), nm);
+if (!existsSync(nm)) {
+  symlinkSync(join(KIT, "node_modules"), nm);
+  // Bun caches directory entries at startup, so this process's bundler would not see the new link: run once more.
+  const again = Bun.spawnSync([process.execPath, "--no-install", import.meta.path, ...process.argv.slice(2)],
+    { stdin: "ignore", stdout: "inherit", stderr: "inherit" });
+  process.exit(again.exitCode ?? 1);
+}
 // A failed build leaves no page behind, so an old page can never be saved as if it were new.
 rmSync(join(dir, "dist/index.html"), { force: true });
 
