@@ -94,7 +94,7 @@ const archSpecificLowPrioritySyscalls = process.arch === 'arm64'
   ? ''
   : '    ioperm, iopl, modify_ldt, lookup_dcookie,';
 
-const SECCOMP_POLICY = [
+export const SECCOMP_POLICY = [
   ...syscallDefines,
   '#define AF_INET 2',
   '#define AF_INET6 10',
@@ -269,6 +269,10 @@ interface ExecuteOptions {
   suppressSuccessLogs?: boolean;
   /* Extra binds for remote_mounts (host src -> in-jail dst; rw only for mount trees). */
   extraBinds?: Array<{ src: string; dst: string; rw?: boolean }>;
+  /* The picture jail (picture.ts) swaps the base config, the seccomp policy and the fd limit. */
+  baseConfigPath?: string;
+  seccompPolicy?: string;
+  maxOpenFiles?: number;
 }
 
 export async function execute(opts: ExecuteOptions, setupGate: NsJailSetupGate = defaultNsJailSetupGate): Promise<NsJailResult> {
@@ -286,12 +290,15 @@ export async function execute(opts: ExecuteOptions, setupGate: NsJailSetupGate =
     enableToolCallPipes,
     suppressSuccessLogs,
     extraBinds,
+    baseConfigPath,
+    seccompPolicy,
+    maxOpenFiles,
   } = opts;
   const logId = nanoid();
   const logPath = `/tmp/nsjail-${logId}.log`;
   const cfgPath = `/tmp/nsjail-${logId}.cfg`;
 
-  fs.writeFileSync(cfgPath, readBaseConfig() + renderJobConfigOverlay(submissionDir, extraBinds), { mode: 0o600 });
+  fs.writeFileSync(cfgPath, (baseConfigPath ? fs.readFileSync(baseConfigPath, 'utf8') : readBaseConfig()) + renderJobConfigOverlay(submissionDir, extraBinds), { mode: 0o600 });
 
   const nsjailArgs = buildArgs({
     logPath,
@@ -304,6 +311,8 @@ export async function execute(opts: ExecuteOptions, setupGate: NsJailSetupGate =
     extraPkgdirs,
     identity,
     enableToolCallPipes,
+    seccompPolicy,
+    maxOpenFiles,
   });
 
   const startTime = Date.now();
@@ -690,6 +699,8 @@ interface BuildArgsOptions {
   extraPkgdirs?: string[];
   identity: SandboxJobIdentity;
   enableToolCallPipes?: boolean;
+  seccompPolicy?: string;
+  maxOpenFiles?: number;
 }
 
 export function buildArgs(opts: BuildArgsOptions): string[] {
@@ -704,6 +715,8 @@ export function buildArgs(opts: BuildArgsOptions): string[] {
     extraPkgdirs,
     identity,
     enableToolCallPipes,
+    seccompPolicy,
+    maxOpenFiles,
   } = opts;
 
   const timeoutSecs = Math.max(1, Math.ceil(timeout / 1000));
@@ -711,7 +724,7 @@ export function buildArgs(opts: BuildArgsOptions): string[] {
   const args: string[] = [
     '--config', cfgPath ?? config.nsjail_config,
     '--log', logPath,
-    '--seccomp_string', SECCOMP_POLICY,
+    '--seccomp_string', seccompPolicy ?? SECCOMP_POLICY,
     '--user', `${SANDBOX_INSIDE_UID}:${identity.uid}:1`,
     '--group', `${SANDBOX_INSIDE_GID}:${identity.gid}:1`,
     '-s', '/usr/bin:/bin',
@@ -744,7 +757,7 @@ export function buildArgs(opts: BuildArgsOptions): string[] {
     '--time_limit', String(timeoutSecs),
     '--rlimit_as', String(config.rlimit_as),
     '--rlimit_fsize', String(config.rlimit_fsize),
-    '--rlimit_nofile', String(config.max_open_files),
+    '--rlimit_nofile', String(maxOpenFiles ?? config.max_open_files),
     '--rlimit_nproc', String(config.max_process_count),
     '--rlimit_core', '0',
     '--rlimit_cpu', String(timeoutSecs),
