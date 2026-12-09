@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { PassThrough } from 'stream';
+import { config } from './config';
 import type { NsJailResult } from './nsjail';
 import { SECCOMP_POLICY } from './nsjail';
 import * as picture from './picture';
@@ -102,11 +103,18 @@ describe('takePicture', () => {
   let calls: PictureShot[];
   const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
 
+  // The runner is root in the image; these unit tests are not, so per-job owners are off here (as in download.test.ts).
+  // The per-job-owner path is exercised by the image run (test-picture.sh) where the runner is root.
+  const perJobUids = config.per_job_uids;
   beforeEach(() => {
     sub = fs.mkdtempSync(path.join(os.tmpdir(), 'picture-job-'));
     calls = [];
+    (config as { per_job_uids: boolean }).per_job_uids = false;
   });
-  afterEach(() => fs.rmSync(sub, { recursive: true, force: true }));
+  afterEach(() => {
+    (config as { per_job_uids: boolean }).per_job_uids = perJobUids;
+    fs.rmSync(sub, { recursive: true, force: true });
+  });
 
   const newRun = (code: number | null = 0): NsJailResult => ({
     stdout: 'built\n', stderr: '', code, signal: null, output: 'built\n', memory: null, message: null,
