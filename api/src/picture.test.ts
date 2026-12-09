@@ -483,6 +483,8 @@ describe('helper client', () => {
 
   test('takePicture reports unavailable, fails the job, and leaves nothing behind', async () => {
     const sub = fs.mkdtempSync(path.join(os.tmpdir(), 'picture-job-'));
+    const perJobUids = config.per_job_uids;
+    (config as { per_job_uids: boolean }).per_job_uids = false; // not root here; see the takePicture block above
     try {
       const dir = path.join(sub, 'app/dist/.la-shot');
       fs.mkdirSync(dir, { recursive: true });
@@ -494,6 +496,7 @@ describe('helper client', () => {
       expect(run.code).toBe(1);
       expect(fs.readdirSync(path.join(sub, 'app/dist'))).toEqual([]);
     } finally {
+      (config as { per_job_uids: boolean }).per_job_uids = perJobUids;
       fs.rmSync(sub, { recursive: true, force: true });
     }
   });

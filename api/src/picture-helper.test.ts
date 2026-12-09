@@ -5,6 +5,10 @@ import * as os from 'os';
 import * as path from 'path';
 import { jailCommand } from './picture';
 
+// These build the helper with gcc and chown request folders to job ids, so they need Linux and root:
+// api/test-picture.sh runs them as root in a container (CI: .github/workflows/apro-picture.yml).
+const AS_ROOT = process.platform === 'linux' && process.getuid?.() === 0;
+
 /* Builds sandbox-picture-helper with the Dockerfile's flags and drives it through its pipes, with NSJAIL_PATH
  * pointing at a stub that prints its argv. Needs gcc and Linux (api/test-picture.sh runs it in a container). */
 
@@ -147,7 +151,7 @@ const line = (req: string, out: string, w: string | number = 900, h: string | nu
 const ranCount = () => (fs.existsSync(ran) ? fs.readFileSync(ran, 'utf8').split('\n').filter(Boolean).length : 0);
 const resetRan = () => fs.rmSync(ran, { force: true });
 
-describe('sandbox-picture-helper refuses without running nsjail', () => {
+describe.skipIf(!AS_ROOT)('sandbox-picture-helper refuses without running nsjail', () => {
   let s: Session;
   beforeAll(() => { s = new Session(stub('stub-refuse', printArgv)); });
   afterAll(async () => { await s.end(); });
@@ -271,7 +275,7 @@ describe('sandbox-picture-helper refuses without running nsjail', () => {
   });
 });
 
-describe('sandbox-picture-helper runs one fixed nsjail command for a good request', () => {
+describe.skipIf(!AS_ROOT)('sandbox-picture-helper runs one fixed nsjail command for a good request', () => {
   const expected = (req: string, out: string, w: number, h: number, uid: number, gid: number, cgroup = true, cfg = '/sandbox_api/config/picture.cfg') => [
     '-q', '--config', cfg, '--seccomp_policy', '/sandbox_api/config/picture.kafel',
     '--user', `65534:${uid}:1`, '--group', `65534:${gid}:1`,
@@ -456,7 +460,7 @@ describe('sandbox-picture-helper runs one fixed nsjail command for a good reques
   }, 60_000);
 });
 
-describe('sandbox-picture-helper lifecycle', () => {
+describe.skipIf(!AS_ROOT)('sandbox-picture-helper lifecycle', () => {
   test('EOF on its input ends it with exit 0', async () => {
     const s = new Session(stub('stub-eof', printArgv));
     expect(await s.end()).toBe(0);
@@ -494,7 +498,7 @@ describe('sandbox-picture-helper lifecycle', () => {
   });
 });
 
-describe('sandbox-picture-helper cannot be traced by its parent', () => {
+describe.skipIf(!AS_ROOT)('sandbox-picture-helper cannot be traced by its parent', () => {
   // catches: a helper left dumpable, so its root parent (the API) can read its memory and environment
   test('/proc/<pid>/environ of the running helper is closed to a same-user reader', async () => {
     const s = new Session(stub('stub-dump', printArgv));
@@ -506,7 +510,7 @@ describe('sandbox-picture-helper cannot be traced by its parent', () => {
   });
 });
 
-describe('images that ship the helper', () => {
+describe.skipIf(!AS_ROOT)('images that ship the helper', () => {
   const kit = path.join(SRC, '..', '..');
   // catches: the launcher and worker images carry the helper but no picture policy or Chrome
   test('only the API image generates the picture policy, and entrypoint.sh starts no helper without it', () => {
@@ -516,7 +520,7 @@ describe('images that ship the helper', () => {
   });
 });
 
-describe('sandbox-picture-helper seccomp filter is the supervisor filter minus socketpair, sendmsg and sendmmsg', () => {
+describe.skipIf(!AS_ROOT)('sandbox-picture-helper seccomp filter is the supervisor filter minus socketpair, sendmsg and sendmmsg', () => {
   const lines = (out: string) => Object.fromEntries(out.trim().split('\n').map(l => l.split('=')));
   const f = () => folders();
 
@@ -546,7 +550,7 @@ describe('sandbox-picture-helper seccomp filter is the supervisor filter minus s
   });
 });
 
-describe('entrypoint.sh gives the API the helper on fds 5 and 6', () => {
+describe.skipIf(!AS_ROOT)('entrypoint.sh gives the API the helper on fds 5 and 6', () => {
   // Runs the real "picture helper" block of entrypoint.sh, then execs a bun that asks for a picture through fds 5/6.
   function boot(helperBin: string, req: string, out: string, lateSmoke = false, kafel?: string, cgroup = 'true') {
     const entry = fs.readFileSync(path.join(SRC, 'entrypoint.sh'), 'utf8');
