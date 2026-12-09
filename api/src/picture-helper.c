@@ -268,10 +268,14 @@ static void handle(char *line) {
         "--rlimit_memlock", "0",
     };
     for (size_t i = 0; i < sizeof fixed / sizeof fixed[0]; i++) argv[n++] = fixed[i];
-    /* fontconfig config for Chrome's text; without it the page falls back to a serif face */
+    /* fontconfig config for Chrome's text; without it the page falls back to a serif face.
+       The runner image keeps it only in the job rootfs, so fall back to that copy. */
     if (is_dir("/etc/fonts")) {
         argv[n++] = "-R";
         argv[n++] = "/etc/fonts";
+    } else if (is_dir("/sandbox-rootfs/etc/fonts")) {
+        argv[n++] = "-R";
+        argv[n++] = "/sandbox-rootfs/etc/fonts:/etc/fonts";
     }
     const char *cgroup = getenv("SANDBOX_USE_CGROUPV2");
     if (!cgroup || strcmp(cgroup, "true") == 0) {
