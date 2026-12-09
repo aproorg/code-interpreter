@@ -1,0 +1,26 @@
+# Fork-owned: runs the la-shot picture jail tests as root in the bun image (api/test-picture.sh).
+# They build sandbox-picture-helper with gcc and chown folders to job ids, so the non-root
+# "API Unit Tests" job skips them. Kept apart from ci.yml so upstream syncs never conflict with it.
+name: Picture jail
+
+on:
+  push:
+    branches: [main, 'sync/**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apro-picture-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  picture-jail:
+    name: Picture jail tests (root)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - name: Run api/test-picture.sh
+        run: sh api/test-picture.sh
