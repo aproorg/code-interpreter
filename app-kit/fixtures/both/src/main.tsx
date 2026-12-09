@@ -1,1 +1,1 @@
-document.getElementById("root")!.textContent = "TSX-marker";
+document.body.append("TSX-marker");
