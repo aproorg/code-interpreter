@@ -216,7 +216,13 @@ rm -rf "$SMOKE_DIR"
 # picture jail is started by a helper that runs before the filter. The API gets its request pipe as fd 5 and its
 # reply pipe as fd 6. A missing or dead helper only costs pictures ("picture unavailable"), never the boot.
 PICTURE_HELPER_BIN="${PICTURE_HELPER_BIN:-/usr/local/bin/sandbox-picture-helper}"
-if [ -x "$PICTURE_HELPER_BIN" ]; then
+# Only the API image generates the picture policy (and ships Chrome); the launcher and worker images carry the helper
+# binary but not this file, so there pictures are unavailable by design.
+PICTURE_KAFEL="${PICTURE_KAFEL:-/sandbox_api/config/picture.kafel}"
+case "$SANDBOX_USE_CGROUPV2" in true|false) ;; *) echo "WARNING: SANDBOX_USE_CGROUPV2=$SANDBOX_USE_CGROUPV2 is neither true nor false; it counts as off" >&2 ;; esac
+if [ -x "$PICTURE_HELPER_BIN" ] && [ ! -f "$PICTURE_KAFEL" ]; then
+    echo "WARNING: $PICTURE_KAFEL is missing; pictures will report unavailable" >&2
+elif [ -x "$PICTURE_HELPER_BIN" ]; then
     coproc PICTURE_HELPER { exec env "SANDBOX_USE_CGROUPV2=$SANDBOX_USE_CGROUPV2" ${PICTURE_CFG:+"PICTURE_CFG=$PICTURE_CFG"} "$PICTURE_HELPER_BIN"; }
     picture_reply_fd="${PICTURE_HELPER[0]}"
     picture_request_fd="${PICTURE_HELPER[1]}"

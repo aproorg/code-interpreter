@@ -52,12 +52,12 @@ describe('picture seccomp policy', () => {
 });
 
 describe('picture.cfg', () => {
-  test('differs from sandbox.cfg only by /dev/null rw and the /tmp size', () => {
+  test('differs from sandbox.cfg only by /dev/null rw, the /tmp size and the pids cap', () => {
     const base = lines(fs.readFileSync(path.join(__dirname, '../config/sandbox.cfg'), 'utf8'));
     const pic = lines(fs.readFileSync(path.join(__dirname, '../config/picture.cfg'), 'utf8'));
     expect(pic.length).toBe(base.length);
     const changed = base.map((l, i) => [i, l, pic[i]] as const).filter(([, a, b]) => a !== b);
-    expect(changed.map(([, , b]) => b)).toEqual(['    rw: true', '    options: "size=256m"']);
+    expect(changed.map(([, , b]) => b)).toEqual(['    rw: true', '    options: "size=256m"', 'cgroup_pids_max: 256']);
     const [first, second] = changed;
     expect(base[first[0] - 2]).toBe('    dst: "/dev/null"');
     expect(second[1]).toBe('    options: "size=20m"');
@@ -491,26 +491,59 @@ describe('helper client', () => {
     }
   });
 
-  // The API gets the helper's pipes as inherited fds 5 and 6; this runs the real default path in a child bun.
+  // The API gets the helper's pipes as inherited fds 5 and 6 (real pipes, as bash makes them, not sockets: they are
+  // reopened by path). Here two fifos opened read-write by sh stand in for them.
+  function withFifos(script: string, extra: Record<string, string> = {}) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fifos-'));
+    const req = path.join(dir, 'req');
+    const rep = path.join(dir, 'rep');
+    Bun.spawnSync(['mkfifo', req, rep]);
+    const env = { PATH: process.env.PATH ?? '', S: script, ...extra };
+    const argv = ['sh', '-c', `exec ${process.execPath} -e "$S" 5<>${req} 6<>${rep}`];
+    return { dir, req, rep, argv, env };
+  }
+
   test('openHelperPipes reads and writes the inherited fds 5 and 6', async () => {
     const script = `
       import { helperClient, openHelperPipes } from ${JSON.stringify(path.join(__dirname, 'picture'))};
       const r = await helperClient(openHelperPipes())({ reqDir: '/r', outDir: '/o', width: 300, height: 400, uid: 1, gid: 2 });
       console.log(JSON.stringify(r));
       process.exit(0);`;
-    const child = spawn('bun', ['-e', script], { stdio: ['ignore', 'pipe', 'inherit', 'ignore', 'ignore', 'pipe', 'pipe'] });
+    const f = withFifos(script);
+    // The helper holds the write end of the reply pipe for as long as it lives; without a writer the API's read sees EOF.
+    const replyEnd = fs.openSync(f.rep, 'r+');
+    const child = spawn(f.argv[0], f.argv.slice(1), { env: f.env, stdio: ['ignore', 'pipe', 'inherit'] });
     let out = '';
     child.stdout!.on('data', d => (out += d));
     let requested = '';
-    const extra = child.stdio as unknown as NodeJS.ReadWriteStream[];
-    const toChild = extra[6];
-    extra[5].on('data', d => {
+    fs.createReadStream(f.req).on('data', d => {
       requested += d;
-      if (requested.endsWith('\n')) toChild.write('0 2\nok');
+      if (requested.endsWith('\n')) {
+        fs.writeSync(replyEnd, '0 2\nok');
+      }
     });
     await new Promise<void>(resolve => child.on('close', () => resolve()));
+    fs.closeSync(replyEnd);
+    fs.rmSync(f.dir, { recursive: true, force: true });
     expect(requested).toBe('v1 /r /o 300 400 1 2\n');
     expect(JSON.parse(out)).toEqual({ code: 0, log: 'ok' });
+  }, 30_000);
+
+  // catches: bash-made fds 5 and 6 inherited by every process the API starts (tar, hosted apps, warmup shells)
+  test('after openHelperPipes no child process inherits the helper pipes', () => {
+    const script = `
+      import { spawnSync } from 'node:child_process';
+      import { openHelperPipes } from ${JSON.stringify(path.join(__dirname, 'picture'))};
+      openHelperPipes();
+      const ls = spawnSync('ls', ['/proc/self/fd'], { encoding: 'utf8' }).stdout.split('\\n').filter(Boolean).map(Number).sort();
+      console.log(JSON.stringify(ls));
+      process.exit(0);`;
+    const f = withFifos(script);
+    const r = Bun.spawnSync(f.argv, { env: f.env, stdio: ['ignore', 'pipe', 'inherit'] });
+    fs.rmSync(f.dir, { recursive: true, force: true });
+    // 0-2 are the child's own; 3 is the directory ls is reading. Anything else is a leak.
+    const fds = JSON.parse(r.stdout.toString()) as number[];
+    expect(fds.filter(fd => fd > 3)).toEqual([]);
   }, 30_000);
 
   test('openHelperPipes finds nothing when fds 5 and 6 are not open', async () => {
@@ -518,4 +551,16 @@ describe('helper client', () => {
     const r = Bun.spawnSync(['bun', '-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
     expect(r.stdout.toString().trim()).toBe('null');
   }, 30_000);
+});
+
+describe('picture.cfg', () => {
+  // catches: Chrome's thread creation failing (EAGAIN) because the cgroup allows fewer pids than rlimit_nproc
+  test('cgroup_pids_max equals the helper rlimit_nproc', () => {
+    const cfg = fs.readFileSync(path.join(__dirname, '../config/picture.cfg'), 'utf8');
+    const helperSrc = fs.readFileSync(path.join(__dirname, 'picture-helper.c'), 'utf8');
+    const pids = cfg.match(/^cgroup_pids_max:\s*(\d+)/m)?.[1];
+    const nproc = helperSrc.match(/"--rlimit_nproc", "(\d+)"/)?.[1];
+    expect(nproc).toBeDefined();
+    expect(pids).toBe(nproc!);
+  });
 });
