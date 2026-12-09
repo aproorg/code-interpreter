@@ -79,7 +79,12 @@ afterAll(() => {
   for (const d of made) fs.rmSync(d, { recursive: true, force: true });
 });
 
-function folders(): { id: string; req: string; out: string } {
+/* Job workspaces belong to the job's identity; the helper only binds folders that do. */
+function own(f: { req: string; out: string }, uid = BASE + 7, gid = uid) {
+  for (const d of [f.req, f.out]) fs.chownSync(d, uid, gid);
+}
+
+function folders(uid = BASE + 7, gid = uid): { id: string; req: string; out: string } {
   const id = fs.mkdtempSync(path.join(ROOT, 'ph-')).slice(ROOT.length + 1);
   made.push(path.join(ROOT, id));
   const req = path.join(ROOT, id, 'req');
@@ -87,6 +92,8 @@ function folders(): { id: string; req: string; out: string } {
   fs.mkdirSync(req);
   fs.mkdirSync(out);
   fs.writeFileSync(path.join(req, 'index.html'), '<html></html>');
+  fs.chownSync(req, uid, gid);
+  fs.chownSync(out, uid, gid);
   return { id, req, out };
 }
 
@@ -278,8 +285,8 @@ describe('sandbox-picture-helper runs one fixed nsjail command for a good reques
   const argv = (r: Reply) => r.body.split('\n').slice(0, -1);
 
   test('the exact argv, with the chrome flags from picture.ts', async () => {
-    const s = new Session(stub('stub-ok', printArgv));
-    const f = folders();
+    const s = new Session(stub('stub-ok', printArgv), { SANDBOX_JOB_UID_COUNT: '16' });
+    const f = folders(BASE + 7, BASE + 8);
     const r = await s.ask(line(f.req, f.out, 900, 700, BASE + 7, BASE + 8));
     await s.end();
     expect(r.code).toBe(0);
@@ -288,26 +295,64 @@ describe('sandbox-picture-helper runs one fixed nsjail command for a good reques
 
   // catches: building the command from the request line instead of from the validated numbers
   test('numbers with leading zeros are passed on as plain numbers', async () => {
-    const s = new Session(stub('stub-zeros', printArgv));
-    const f = folders();
+    const s = new Session(stub('stub-zeros', printArgv), { SANDBOX_JOB_UID_COUNT: '16' });
+    const f = folders(BASE + 7, BASE + 8);
     const r = await s.ask(line(f.req, f.out, '0900', '0700', `0${BASE + 7}`, `0${BASE + 8}`));
     await s.end();
     expect(argv(r)).toEqual(expected(f.req, f.out, 900, 700, BASE + 7, BASE + 8));
   });
 
   test('both ends of every range are accepted: 200x200 at the lowest ids, 4000x4000 at the highest', async () => {
-    const s = new Session(stub('stub-edges', printArgv));
-    const f = folders();
+    const s = new Session(stub('stub-edges', printArgv), { SANDBOX_JOB_UID_COUNT: '16' });
+    const f = folders(BASE, BASE);
     const low = await s.ask(line(f.req, f.out, 200, 200, BASE, BASE));
-    const high = await s.ask(line(f.req, f.out, 4000, 4000, BASE + 65535, BASE + 65535));
+    own(f, BASE + 15);
+    const high = await s.ask(line(f.req, f.out, 4000, 4000, BASE + 15, BASE + 15));
     await s.end();
     expect(argv(low)).toEqual(expected(f.req, f.out, 200, 200, BASE, BASE));
-    expect(argv(high)).toEqual(expected(f.req, f.out, 4000, 4000, BASE + 65535, BASE + 65535));
+    expect(argv(high)).toEqual(expected(f.req, f.out, 4000, 4000, BASE + 15, BASE + 15));
+  });
+
+  // catches: a range of 65536 ids when the API only hands out SANDBOX_JOB_UID_COUNT of them
+  test('the id range ends at base + SANDBOX_JOB_UID_COUNT (default 8, or SANDBOX_MAX_CONCURRENT_JOBS)', async () => {
+    const s = new Session(stub('stub-count', printArgv));
+    const t = new Session(stub('stub-count-jobs', printArgv), { SANDBOX_MAX_CONCURRENT_JOBS: '3' });
+    const f = folders(BASE + 8, BASE + 8);
+    const past = await s.ask(line(f.req, f.out, 900, 700, BASE + 8, BASE + 8));
+    own(f, BASE + 7);
+    const last = await s.ask(line(f.req, f.out, 900, 700, BASE + 7, BASE + 7));
+    const jobs = await t.ask(line(f.req, f.out, 900, 700, BASE + 3, BASE + 3));
+    await s.end();
+    await t.end();
+    expect(past.code).toBe(-1);
+    expect(past.body).toMatch(/not a job identity/);
+    expect(last.code).toBe(0);
+    expect(jobs.code).toBe(-1);
+  });
+
+  // catches: binding a folder some other job (or the API) owns into this job's jail
+  test('a folder owned by anyone but the job identity is refused, nsjail not run', async () => {
+    const s = new Session(stub('stub-owner', printArgv));
+    resetRan();
+    const f = folders();
+    own({ req: f.req, out: f.out }, BASE + 6, BASE + 7);
+    const wrongUid = await s.ask(line(f.req, f.out));
+    own({ req: f.req, out: f.out }, BASE + 7, BASE + 6);
+    const wrongGid = await s.ask(line(f.req, f.out));
+    own({ req: f.req, out: f.out }, BASE + 7);
+    fs.chownSync(f.out, 0, 0);
+    const wrongOut = await s.ask(line(f.req, f.out));
+    await s.end();
+    for (const r of [wrongUid, wrongGid, wrongOut]) {
+      expect(r.code).toBe(-1);
+      expect(r.body).toMatch(/not owned by the job identity/);
+    }
+    expect(ranCount()).toBe(0);
   });
 
   test('SANDBOX_JOB_UID_BASE and SANDBOX_JOB_GID_BASE move the accepted range', async () => {
     const s = new Session(stub('stub-base', printArgv), { SANDBOX_JOB_UID_BASE: '1000', SANDBOX_JOB_GID_BASE: '5000' });
-    const f = folders();
+    const f = folders(1000, 5000);
     const ok = await s.ask(line(f.req, f.out, 900, 700, 1000, 5000));
     const swapped = await s.ask(line(f.req, f.out, 900, 700, 5000, 1000));
     await s.end();
@@ -317,7 +362,7 @@ describe('sandbox-picture-helper runs one fixed nsjail command for a good reques
 
   test('without per-job uids only 65534 is accepted', async () => {
     const s = new Session(stub('stub-nobody', printArgv), { SANDBOX_PER_JOB_UIDS: 'false' });
-    const f = folders();
+    const f = folders(65534, 65534);
     const ok = await s.ask(line(f.req, f.out, 900, 700, 65534, 65534));
     const per = await s.ask(line(f.req, f.out, 900, 700, BASE, BASE));
     await s.end();
@@ -424,6 +469,19 @@ describe('sandbox-picture-helper lifecycle', () => {
     expect(ranCount()).toBe(0);
   });
 
+  // catches: waitpid(…, 0) after the output ended, which waits forever for an nsjail that closed its pipes and stayed
+  test('an nsjail that closes its output and keeps running is killed at the deadline', async () => {
+    const s = new Session(stub('stub-mute', 'exec 1>&- 2>&-; exec sleep 300'), { PICTURE_HELPER_DEADLINE_S: '2' });
+    const f = folders();
+    const started = Date.now();
+    const r = await s.ask(line(f.req, f.out));
+    const took = Date.now() - started;
+    await s.end();
+    expect(r.code).toBe(137);
+    expect(took).toBeGreaterThanOrEqual(1_500);
+    expect(took).toBeLessThan(6_000);
+  }, 20_000);
+
   test('a missing nsjail is a reply, not a crash: 127, and the helper keeps serving', async () => {
     const s = new Session('/nonexistent/nsjail');
     const f = folders();
@@ -432,6 +490,28 @@ describe('sandbox-picture-helper lifecycle', () => {
     expect(first.code).toBe(127);
     expect(second.code).toBe(-1);
     expect(await s.end()).toBe(0);
+  });
+});
+
+describe('sandbox-picture-helper cannot be traced by its parent', () => {
+  // catches: a helper left dumpable, so its root parent (the API) can read its memory and environment
+  test('/proc/<pid>/environ of the running helper is closed to a same-user reader', async () => {
+    const s = new Session(stub('stub-dump', printArgv));
+    await s.ask('hello');
+    let readable = true;
+    try { fs.readFileSync(`/proc/${s.child.pid}/environ`); } catch { readable = false; }
+    await s.end();
+    expect(readable).toBe(false);
+  });
+});
+
+describe('images that ship the helper', () => {
+  const kit = path.join(SRC, '..', '..');
+  // catches: the launcher and worker images carry the helper but no picture policy or Chrome
+  test('only the API image generates the picture policy, and entrypoint.sh starts no helper without it', () => {
+    expect(fs.readFileSync(path.join(kit, 'api/Dockerfile'), 'utf8')).toContain('gen-picture.ts kafel > config/picture.kafel');
+    const entry = fs.readFileSync(path.join(SRC, 'entrypoint.sh'), 'utf8');
+    expect(entry).toContain('PICTURE_KAFEL is missing');
   });
 });
 
@@ -467,7 +547,7 @@ describe('sandbox-picture-helper seccomp filter is the supervisor filter minus s
 
 describe('entrypoint.sh gives the API the helper on fds 5 and 6', () => {
   // Runs the real "picture helper" block of entrypoint.sh, then execs a bun that asks for a picture through fds 5/6.
-  function boot(helperBin: string, req: string, out: string, lateSmoke = false) {
+  function boot(helperBin: string, req: string, out: string, lateSmoke = false, kafel?: string, cgroup = 'true') {
     const entry = fs.readFileSync(path.join(SRC, 'entrypoint.sh'), 'utf8');
     let block = entry.slice(entry.indexOf('# >>> picture helper'), entry.indexOf('# <<< picture helper'));
     // A helper that has already stopped reading by the time the smoke line goes out, without a race in the test.
@@ -483,9 +563,9 @@ describe('entrypoint.sh gives the API the helper on fds 5 and 6', () => {
       } catch (e) { console.log('RESULT ' + (e as Error).message); }
       process.exit(0);`;
     // bun starts children with SIGPIPE ignored and bash would keep it ignored; the container starts it with the default.
-    const r = spawnSync('perl', ['-e', '$SIG{PIPE} = "DEFAULT"; exec @ARGV', 'bash', '-c', `set -e; SANDBOX_USE_CGROUPV2=true; . ${blockFile}; exec ${process.execPath} -e "$CLIENT"`], {
+    const r = spawnSync('perl', ['-e', '$SIG{PIPE} = "DEFAULT"; exec @ARGV', 'bash', '-c', `set -e; SANDBOX_USE_CGROUPV2=${cgroup}; . ${blockFile}; exec ${process.execPath} -e "$CLIENT"`], {
       encoding: 'utf8',
-      env: { PATH: process.env.PATH ?? '', NSJAIL_PATH: stub('stub-boot', printArgv), PICTURE_HELPER_BIN: helperBin, CLIENT: client },
+      env: { PATH: process.env.PATH ?? '', NSJAIL_PATH: stub('stub-boot', printArgv), PICTURE_HELPER_BIN: helperBin, PICTURE_KAFEL: kafel ?? stub('kafel', ''), CLIENT: client },
       timeout: 60_000,
     });
     return { out: r.stdout, err: r.stderr, result: r.stdout.split('\n').find(l => l.startsWith('RESULT '))?.slice(7) ?? '' };
@@ -499,6 +579,19 @@ describe('entrypoint.sh gives the API the helper on fds 5 and 6', () => {
     const reply = JSON.parse(r.result) as Reply & { log?: string };
     expect(reply.code).toBe(0);
     expect(reply.log).toContain(`${f.req}:/mnt/in\n`);
+  }, 60_000);
+
+  test('no picture policy (launcher and worker images): a warning, no helper started, pictures unavailable', () => {
+    const f = folders();
+    const r = boot(helper, f.req, f.out, false, '/nonexistent/picture.kafel');
+    expect(r.err).toContain('picture.kafel is missing; pictures will report unavailable');
+    expect(r.result).toBe('la-shot: picture unavailable (helper not running)');
+  }, 60_000);
+
+  test('SANDBOX_USE_CGROUPV2 other than true or false warns', () => {
+    const f = folders();
+    const r = boot(helper, f.req, f.out, false, undefined, 'yes');
+    expect(r.err).toContain('SANDBOX_USE_CGROUPV2=yes is neither true nor false');
   }, 60_000);
 
   test('no helper binary: a warning, the API still starts, pictures are unavailable', () => {

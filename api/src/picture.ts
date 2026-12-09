@@ -203,9 +203,15 @@ export function openHelperPipes(): HelperPipes | null {
   } catch {
     return null;
   }
+  /* bash hands the pipes over as fds that are not close-on-exec, so every child this process starts (tar, a hosted
+   * app, a warmup shell) would inherit them. Reopen them as close-on-exec fds and close the originals. */
+  const request = fs.openSync(`/proc/self/fd/${REQUEST_FD}`, 'w');
+  const reply = fs.openSync(`/proc/self/fd/${REPLY_FD}`, 'r');
+  fs.closeSync(REQUEST_FD);
+  fs.closeSync(REPLY_FD);
   return {
-    to: fs.createWriteStream('', { fd: REQUEST_FD, autoClose: false }),
-    from: fs.createReadStream('', { fd: REPLY_FD, autoClose: false }),
+    to: fs.createWriteStream('', { fd: request, autoClose: false }),
+    from: fs.createReadStream('', { fd: reply, autoClose: false }),
   };
 }
 
