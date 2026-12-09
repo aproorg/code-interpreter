@@ -9,6 +9,6 @@ docker run --rm -v "$root:/src:ro" oven/bun:1.4.4-debian sh -c '
   mkdir /w && cd /src && tar cf - --exclude=node_modules api app-kit shared | tar xf - -C /w
   apt-get update >/dev/null && apt-get install -y --no-install-recommends gcc libc6-dev >/dev/null
   cd /w/api && bun install --frozen-lockfile >/dev/null
-  bun test src/picture.test.ts src/picture-helper.test.ts src/job-helpers.test.ts
+  bun test src/picture.test.ts src/picture-helper.test.ts src/picture-files.test.ts src/job-helpers.test.ts
   bun test src/nsjail.test.ts -t "NsJail|renderJobConfigOverlay"
 '

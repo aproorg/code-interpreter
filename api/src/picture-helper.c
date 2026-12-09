@@ -25,13 +25,13 @@
 
 #define MAX_LINE 4096
 #define MAX_TAIL 65536
-#define DEADLINE_SECONDS 35
+#define DEADLINE_SECONDS 35 /* PICTURE_HELPER_DEADLINE_S overrides it, for tests */
 #define MEM_MAX "1073741824"
 #define ROOT "/tmp/sandbox"
 #define MIN_SIDE 200
 #define MAX_SIDE 4000
 #define NOBODY 65534
-#define ID_SPAN 65536UL
+#define DEFAULT_ID_COUNT 8UL
 
 static void write_all(const char *data, size_t len) {
     while (len > 0) {
@@ -107,6 +107,8 @@ static int plain_file(const char *dir, const char *name) {
     return lstat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
+/* The same range the API hands out: SANDBOX_JOB_UID_COUNT ids from the base (config.ts: it defaults to
+ * SANDBOX_MAX_CONCURRENT_JOBS, which defaults to 8; the gid range uses the same count). */
 static int job_id(const char *field, unsigned long base_default, const char *base_env, unsigned long *out) {
     unsigned long v;
     if (!parse_number(field, &v)) return 0;
@@ -115,8 +117,18 @@ static int job_id(const char *field, unsigned long base_default, const char *bas
         return v == NOBODY;
     }
     unsigned long base = env_number(base_env, base_default);
+    unsigned long count = env_number("SANDBOX_JOB_UID_COUNT", env_number("SANDBOX_MAX_CONCURRENT_JOBS", DEFAULT_ID_COUNT));
     *out = v;
-    return v >= base && v < base + ID_SPAN;
+    return v >= base && v < base + count;
+}
+
+/* Every job workspace is chowned to the job's identity (workspace-isolation.ts), and so is what the jail makes in
+ * it. With per-job ids on, a folder owned by anyone else is not this job's and is not bound into a jail. */
+static int owned_by(const char *path, unsigned long uid, unsigned long gid) {
+    struct stat st;
+    const char *per = getenv("SANDBOX_PER_JOB_UIDS");
+    if (per && strcmp(per, "true") != 0) return 1;
+    return lstat(path, &st) == 0 && st.st_uid == uid && st.st_gid == gid;
 }
 
 struct tail {
@@ -166,7 +178,7 @@ static void run_nsjail(char **argv) {
     close(out[1]);
     static struct tail tail;
     tail.len = 0;
-    long deadline = now_ms() + DEADLINE_SECONDS * 1000L;
+    long deadline = now_ms() + (long)env_number("PICTURE_HELPER_DEADLINE_S", DEADLINE_SECONDS) * 1000L;
     int timed_out = 0;
     for (;;) {
         long left = deadline - now_ms();
@@ -185,13 +197,24 @@ static void run_nsjail(char **argv) {
         if (n <= 0) break;
         tail_add(&tail, chunk, (size_t)n);
     }
-    if (timed_out) {
-        kill(-pid, SIGKILL);
-        kill(pid, SIGKILL);
-    }
     close(out[0]);
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    /* nsjail can close its output and keep running, so the wait honours the deadline too. */
+    for (int killed = 0;;) {
+        if (timed_out && !killed) {
+            kill(-pid, SIGKILL);
+            kill(pid, SIGKILL);
+            killed = 1;
+        }
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid || (r < 0 && errno != EINTR)) break;
+        if (!killed && now_ms() >= deadline) {
+            timed_out = 1;
+            continue;
+        }
+        struct timespec nap = { 0, 10 * 1000000L };
+        nanosleep(&nap, NULL);
+    }
     int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
     reply(code, tail.data, tail.len);
 }
@@ -218,6 +241,8 @@ static void handle(char *line) {
     if (!job_id(field[5], 200000, "SANDBOX_JOB_UID_BASE", &uid) || !job_id(field[6], 200000, "SANDBOX_JOB_GID_BASE", &gid)) {
         return refuse("la-shot: refused: uid or gid is not a job identity");
     }
+
+    if (!owned_by(req, uid, gid) || !owned_by(out, uid, gid)) return refuse("la-shot: refused: folder is not owned by the job identity");
 
     char user[48], group[48], bind_in[2 * MAX_LINE], bind_out[2 * MAX_LINE];
     snprintf(user, sizeof user, "%d:%lu:1", NOBODY, uid);
@@ -259,6 +284,12 @@ static void handle(char *line) {
 }
 
 int main(void) {
+    /* The API is this process's parent and runs as root: without this it could ptrace the helper, which carries a
+     * filter the API does not. */
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) {
+        perror("sandbox picture helper dumpable");
+        return 125;
+    }
     struct sock_filter instructions[] = {
         SUPERVISOR_ARCH_CHECK
         DENY_URING
