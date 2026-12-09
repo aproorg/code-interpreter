@@ -46,4 +46,4 @@ check "plain multi-file html builds to one page with css and js inlined" \
   '!<link' '!src=' '!style.css' '!app.js'
 check "plain page pictured with no errors" "$(run plain '&& la-shot')" "la-shot: no errors"
 check "plain page with a remote script url is refused" "$(run plainremote)" "la-build:.*https://cdn.example.com/lib.js" "!la-build: ok"
-check "main.tsx wins over index.html" "$(run both '&& cat /mnt/data/app/dist/index.html')" "la-build: ok" "main.tsx" "!PLAINJS-marker"
+check "main.tsx wins over index.html" "$(run both '&& cat /mnt/data/app/dist/index.html')" "la-build: ok" "main.tsx" "!PLAINJS-marker" "TSX-marker"
