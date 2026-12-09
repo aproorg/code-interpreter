@@ -166,7 +166,7 @@ describe.skipIf(!AS_ROOT)('sandbox-picture-helper refuses without running nsjail
     expect(ranCount()).toBe(0);
   }
   const SHAPE = /plain folder/;
-  const f = folders();
+  const f = AS_ROOT ? folders() : ({} as ReturnType<typeof folders>); // the describe body runs even when skipped
 
   // catches: a regexp-only check that lets ".." through because "." is in the allowed characters
   test('a ".." component, even when it lands on a real folder', () => refused(line(`${f.req}/../req`, f.out), SHAPE));
