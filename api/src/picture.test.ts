@@ -88,7 +88,7 @@ describe('la-shot and picture.ts agree', () => {
     expect(a[0]).toContain('Þórður er ekki heima');
     expect(picture.summary(a, '/mnt/data/app/dist/shot.png')).toEqual((shot as any).summary(a, '/mnt/data/app/dist/shot.png'));
     expect(picture.summary(a, 'p').errors).toBe(2);
-    expect(picture.summary([], 'p').text).toBe('la-shot: no errors; picture p (read it to see the page)');
+    expect(picture.summary([], 'p').text).toBe('la-shot: no errors; picture p (it is shown to you with this result)');
   });
 
   test('same Chrome flags', () => {
@@ -165,7 +165,7 @@ describe('takePicture', () => {
     await take(run, fakeJail(chromeLog('hello')));
     expect(fs.readFileSync(path.join(sub, 'app/dist/shot.png'))).toEqual(PNG);
     expect(run.code).toBe(0);
-    const tail = 'la-shot: no errors; picture /mnt/data/app/dist/shot.png (read it to see the page)\n';
+    const tail = 'la-shot: no errors; picture /mnt/data/app/dist/shot.png (it is shown to you with this result)\n';
     expect(run.stdout.startsWith('built\n')).toBe(true);
     expect(run.stdout.endsWith(tail)).toBe(true);
     expect(run.stdout).toContain('"hello"');

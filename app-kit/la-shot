@@ -22,7 +22,7 @@ export const consoleLines = (log: string, url: string) => log.split("\n").filter
 
 export function summary(lines: string[], shot: string) {
   const bad = lines.filter((l) => /"(Uncaught|console\.error: )/.test(l)).length;
-  return { errors: bad, text: `la-shot: ${bad ? `${bad} error(s)` : "no errors"}; picture ${shot} (read it to see the page)` };
+  return { errors: bad, text: `la-shot: ${bad ? `${bad} error(s)` : "no errors"}; picture ${shot} (it is shown to you with this result)` };
 }
 
 // Stub powers: same shapes as the viewer's runtime, canned data only, no calls out.
