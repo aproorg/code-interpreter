@@ -18,7 +18,9 @@ if (!entry && !existsSync(htmlEntry)) fail(`no entry: write ${dir}/src/main.tsx 
 if (entry && existsSync(htmlEntry)) console.log(`la-build: both ${entry.slice(dir.length + 1)} and src/index.html exist; building ${entry.slice(dir.length + 1)}`);
 const plain = !entry;
 const nm = join(dir, "node_modules");
+if (!existsSync(join(KIT, "node_modules"))) fail(`app kit missing at ${KIT} (the image has no /pkgs/app-kit)`);
 if (!existsSync(nm)) {
+  rmSync(nm, { force: true }); // a dangling link from a kit that was missing
   symlinkSync(join(KIT, "node_modules"), nm);
   // Bun caches directory entries at startup, so this process's bundler would not see the new link: run once more.
   const again = Bun.spawnSync([process.execPath, "--no-install", import.meta.path, ...process.argv.slice(2)],
