@@ -39,6 +39,7 @@ function stub(name: string, body: string): string {
 
 
 beforeAll(() => {
+  if (!AS_ROOT) return;
   fs.mkdirSync(ROOT, { recursive: true });
   work = fs.mkdtempSync(path.join(os.tmpdir(), 'picture-helper-'));
   ran = path.join(work, 'ran');
@@ -79,6 +80,7 @@ int main(void) {
 });
 
 afterAll(() => {
+  if (!AS_ROOT) return;
   fs.rmSync(work, { recursive: true, force: true });
   for (const d of made) fs.rmSync(d, { recursive: true, force: true });
 });
