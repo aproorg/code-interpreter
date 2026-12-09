@@ -268,6 +268,11 @@ static void handle(char *line) {
         "--rlimit_memlock", "0",
     };
     for (size_t i = 0; i < sizeof fixed / sizeof fixed[0]; i++) argv[n++] = fixed[i];
+    /* fontconfig config for Chrome's text; without it the page falls back to a serif face */
+    if (is_dir("/etc/fonts")) {
+        argv[n++] = "-R";
+        argv[n++] = "/etc/fonts";
+    }
     const char *cgroup = getenv("SANDBOX_USE_CGROUPV2");
     if (!cgroup || strcmp(cgroup, "true") == 0) {
         argv[n++] = "--use_cgroupv2";

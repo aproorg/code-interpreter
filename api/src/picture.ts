@@ -57,7 +57,7 @@ export const consoleLines = (log: string, url: string): string[] =>
 
 export function summary(found: string[], shot: string): { errors: number; text: string } {
   const bad = found.filter(l => /"(Uncaught|console\.error: )/.test(l)).length;
-  return { errors: bad, text: `la-shot: ${bad ? `${bad} error(s)` : 'no errors'}; picture ${shot} (read it to see the page)` };
+  return { errors: bad, text: `la-shot: ${bad ? `${bad} error(s)` : 'no errors'}; picture ${shot} (it is shown to you with this result)` };
 }
 
 function lstat(p: string): fs.Stats | null {
