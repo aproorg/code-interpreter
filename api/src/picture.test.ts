@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { spawn } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { config } from './config';
+import { PassThrough } from 'stream';
 import type { NsJailResult } from './nsjail';
-import { SECCOMP_POLICY, type execute } from './nsjail';
+import { SECCOMP_POLICY } from './nsjail';
 import * as picture from './picture';
-import { PICTURE_SECCOMP_POLICY, derivePicturePolicy, takePicture } from './picture';
+import { PICTURE_SECCOMP_POLICY, derivePicturePolicy, takePicture, type PictureResult, type PictureShot } from './picture';
 
 const lines = (s: string): string[] => s.split('\n');
 const identity = { slot: 0, uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0, perJobUid: false };
@@ -97,9 +98,8 @@ describe('la-shot and picture.ts agree', () => {
 });
 
 describe('takePicture', () => {
-  type Opts = Parameters<typeof execute>[0];
   let sub: string;
-  let calls: Opts[];
+  let calls: PictureShot[];
   const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
 
   beforeEach(() => {
@@ -125,10 +125,10 @@ describe('takePicture', () => {
     .map(m => `[1208/1:INFO:CONSOLE(1)] "${m}", source: file:///mnt/in/index.html (1)`).join('\n');
 
   function fakeJail(log: string, writePicture = true) {
-    return async (o: Opts): Promise<NsJailResult> => {
+    return async (o: PictureShot): Promise<PictureResult> => {
       calls.push(o);
-      if (writePicture) fs.writeFileSync(path.join(o.submissionDir, 'shot.png'), PNG);
-      return { ...newRun(0), stderr: log, output: log };
+      if (writePicture) fs.writeFileSync(path.join(o.outDir, 'shot.png'), PNG);
+      return { code: 0, log };
     };
   }
 
@@ -172,31 +172,23 @@ describe('takePicture', () => {
     expect(run.output.endsWith(tail)).toBe(true);
   });
 
-  test('the jail is started with the picture rules, the page read-only and its own output folder', async () => {
+  test('the helper is asked for the real request folder, the size, the job identity and its own output folder', async () => {
     const real = fs.realpathSync(request(JSON.stringify({ width: 900, height: 700 })));
     await take(newRun(), fakeJail(''));
+    expect(calls.length).toBe(1);
     const [o] = calls;
-    expect(o.baseConfigPath).toBe(path.join(path.dirname(config.nsjail_config), 'picture.cfg'));
-    expect(o.seccompPolicy).toBe(PICTURE_SECCOMP_POLICY);
-    expect(o.maxOpenFiles).toBe(1024);
-    expect(o.unlimitedAddressSpace).toBe(true);
-    expect(o.maxProcesses).toBe(256);
-    expect(o.timeout).toBe(30_000);
-    expect(o.memoryLimit).toBe(123456789);
-    expect(o.identity).toBe(identity);
-    expect(o.extraBinds).toEqual([{ src: real, dst: '/mnt/in', rw: false }]);
-    expect(o.submissionDir.startsWith(sub)).toBe(false);
-    expect(o.command[0]).toBe('/usr/bin/chromium-headless-shell');
-    expect(o.command).toContain('--window-size=900,700');
-    expect(o.command).toContain('--screenshot=/mnt/data/shot.png');
-    expect(o.command[o.command.length - 1]).toBe('file:///mnt/in/index.html');
-    expect(o.envVars).toEqual({});
+    expect(o.reqDir).toBe(real);
+    expect(o.width).toBe(900);
+    expect(o.height).toBe(700);
+    expect(o.uid).toBe(identity.uid);
+    expect(o.gid).toBe(identity.gid);
+    expect(o.outDir.startsWith(sub)).toBe(false);
   });
 
   test('the output folder is gone afterwards', async () => {
     request();
     await take(newRun(), fakeJail(''));
-    expect(fs.existsSync(calls[0].submissionDir)).toBe(false);
+    expect(fs.existsSync(calls[0].outDir)).toBe(false);
   });
 
   test('page errors: exit code becomes 1 and the report lists each one, Icelandic intact', async () => {
@@ -329,8 +321,201 @@ describe('takePicture', () => {
         request(JSON.stringify({ width: w, height: h }));
         await take(newRun(), fakeJail(''));
         expect(calls.length).toBe(1);
-        expect(calls[0].command).toContain(`--window-size=${w},${h}`);
+        expect([calls[0].width, calls[0].height]).toEqual([w, h]);
       });
     }
   });
+});
+
+describe('generated files agree with picture.ts', () => {
+  const run = (what: string): string => {
+    const r = Bun.spawnSync(['bun', path.join(__dirname, '../scripts/gen-picture.ts'), what]);
+    expect(r.exitCode).toBe(0);
+    return r.stdout.toString();
+  };
+
+  // catches: a policy edit that never reaches the file the helper hands to nsjail
+  test('gen-picture kafel is exactly PICTURE_SECCOMP_POLICY', () => {
+    expect(run('kafel')).toBe(PICTURE_SECCOMP_POLICY);
+  });
+
+  // catches: a Chrome flag changed in picture.ts while the helper keeps running the old list
+  test('picture-chrome-args.h is what gen-picture header writes now', () => {
+    expect(fs.readFileSync(path.join(__dirname, 'picture-chrome-args.h'), 'utf8')).toBe(run('header'));
+  });
+
+  test('the header carries every flag of jailCommand, and the size as the only format', () => {
+    const header = fs.readFileSync(path.join(__dirname, 'picture-chrome-args.h'), 'utf8');
+    const strings = [...header.matchAll(/^ {4}"(.*)"/gm)].map(m => m[1]);
+    expect(strings).toEqual(picture.jailCommand(0, 0).map(a => (a === '--window-size=0,0' ? '--window-size=%d,%d' : a)));
+  });
+});
+
+describe('helper client', () => {
+  const shot = (n = 1): PictureShot => ({ reqDir: `/tmp/sandbox/a${n}/req`, outDir: `/tmp/sandbox/b${n}`, width: 900, height: 700, uid: 200007, gid: 200008 });
+  const wire = () => {
+    const to = new PassThrough();
+    const from = new PassThrough();
+    const sent: string[] = [];
+    to.on('data', d => sent.push(d.toString()));
+    return { to, from, sent };
+  };
+  const answer = (from: PassThrough, code: number, body: string) =>
+    from.write(`${code} ${Buffer.byteLength(body)}\n${body}`);
+  const tick = () => new Promise(r => setTimeout(r, 10));
+  const UNAVAILABLE = 'la-shot: picture unavailable (helper not running)';
+
+  test('writes one v1 line with the six values and returns the code and body', async () => {
+    const w = wire();
+    const pending = picture.helperClient(w)(shot());
+    await tick();
+    expect(w.sent.join('')).toBe('v1 /tmp/sandbox/a1/req /tmp/sandbox/b1 900 700 200007 200008\n');
+    answer(w.from, 0, 'chrome said hi');
+    expect(await pending).toEqual({ code: 0, log: 'chrome said hi' });
+  });
+
+  // catches: parsing the body per line or per chunk, and cutting at the first newline
+  test('a body with newlines, Icelandic text and several chunks arrives whole', async () => {
+    const w = wire();
+    const pending = picture.helperClient(w)(shot());
+    await tick();
+    const body = 'lína 1\nÞórður vantar\n';
+    const bytes = Buffer.from(`3 ${Buffer.byteLength(body)}\n${body}`);
+    w.from.write(bytes.subarray(0, 3));
+    await tick();
+    w.from.write(bytes.subarray(3, 20));
+    w.from.write(bytes.subarray(20));
+    expect(await pending).toEqual({ code: 3, log: body });
+  });
+
+  test('a refusal (-1) is returned like any other answer', async () => {
+    const w = wire();
+    const pending = picture.helperClient(w)(shot());
+    await tick();
+    answer(w.from, -1, 'la-shot: refused: nope');
+    expect(await pending).toEqual({ code: -1, log: 'la-shot: refused: nope' });
+  });
+
+  // catches: no mutex, two pictures sharing the one reply stream
+  test('the second request is written only after the first is answered, and each gets its own answer', async () => {
+    const w = wire();
+    const ask = picture.helperClient(w);
+    const first = ask(shot(1));
+    const second = ask(shot(2));
+    await tick();
+    expect(w.sent.length).toBe(1);
+    expect(w.sent[0]).toContain('/tmp/sandbox/a1/req');
+    answer(w.from, 0, 'one');
+    expect(await first).toEqual({ code: 0, log: 'one' });
+    await tick();
+    expect(w.sent.length).toBe(2);
+    expect(w.sent[1]).toContain('/tmp/sandbox/a2/req');
+    answer(w.from, 0, 'two');
+    expect(await second).toEqual({ code: 0, log: 'two' });
+  });
+
+  // catches: a failed first request poisoning the queue so the second never settles
+  test('a request that times out does not leave the one queued behind it hanging', async () => {
+    const w = wire();
+    const ask = picture.helperClient(w, 30);
+    const first = ask(shot(1));
+    const second = ask(shot(2));
+    await expect(first).rejects.toThrow(/timed out/);
+    await expect(second).rejects.toThrow(UNAVAILABLE);
+  });
+
+  // catches: waiting forever on a helper that never answers
+  test('no answer in time: rejects with a timeout, and later requests fail at once', async () => {
+    const w = wire();
+    const ask = picture.helperClient(w, 30);
+    const started = Date.now();
+    await expect(ask(shot())).rejects.toThrow('la-shot: picture timed out after 0s (helper not answering)');
+    expect(Date.now() - started).toBeLessThan(2000);
+    w.sent.length = 0;
+    await expect(ask(shot())).rejects.toThrow(UNAVAILABLE);
+    expect(w.sent).toEqual([]);
+  });
+
+  // catches: a closed reply pipe leaving the request pending
+  test('the reply pipe closing mid-request rejects with unavailable', async () => {
+    const w = wire();
+    const pending = picture.helperClient(w)(shot());
+    await tick();
+    w.from.end();
+    await expect(pending).rejects.toThrow(UNAVAILABLE);
+  });
+
+  test('a pipe that was already closed answers unavailable without writing', async () => {
+    const w = wire();
+    const ask = picture.helperClient(w);
+    w.from.end();
+    await tick();
+    await expect(ask(shot())).rejects.toThrow(UNAVAILABLE);
+    expect(w.sent).toEqual([]);
+  });
+
+  test('the request pipe erroring rejects with unavailable', async () => {
+    const w = wire();
+    w.to.destroy();
+    await tick();
+    await expect(picture.helperClient(w)(shot())).rejects.toThrow(UNAVAILABLE);
+  });
+
+  test('no pipes at all (helper missing) answers unavailable', async () => {
+    await expect(picture.helperClient(null)(shot())).rejects.toThrow(UNAVAILABLE);
+  });
+
+  // catches: reading a malformed head as a length and swallowing the next answer
+  test('an answer with a garbled head rejects with unavailable', async () => {
+    const w = wire();
+    const pending = picture.helperClient(w)(shot());
+    await tick();
+    w.from.write('hello\n');
+    await expect(pending).rejects.toThrow(UNAVAILABLE);
+  });
+
+  test('takePicture reports unavailable, fails the job, and leaves nothing behind', async () => {
+    const sub = fs.mkdtempSync(path.join(os.tmpdir(), 'picture-job-'));
+    try {
+      const dir = path.join(sub, 'app/dist/.la-shot');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'index.html'), '<html></html>');
+      fs.writeFileSync(path.join(dir, 'request.json'), '{"width":900,"height":700}');
+      const run: NsJailResult = { stdout: '', stderr: '', code: 0, signal: null, output: '', memory: null, message: null, status: null, cpu_time: null, wall_time: 1 };
+      await takePicture({ submissionDir: sub, identity, pkgdir: '/pkgs', memoryLimit: 1, outputMaxSize: 1 << 20, run }, picture.helperClient(null));
+      expect(run.stdout).toBe(`${UNAVAILABLE}\n`);
+      expect(run.code).toBe(1);
+      expect(fs.readdirSync(path.join(sub, 'app/dist'))).toEqual([]);
+    } finally {
+      fs.rmSync(sub, { recursive: true, force: true });
+    }
+  });
+
+  // The API gets the helper's pipes as inherited fds 5 and 6; this runs the real default path in a child bun.
+  test('openHelperPipes reads and writes the inherited fds 5 and 6', async () => {
+    const script = `
+      import { helperClient, openHelperPipes } from ${JSON.stringify(path.join(__dirname, 'picture'))};
+      const r = await helperClient(openHelperPipes())({ reqDir: '/r', outDir: '/o', width: 300, height: 400, uid: 1, gid: 2 });
+      console.log(JSON.stringify(r));
+      process.exit(0);`;
+    const child = spawn('bun', ['-e', script], { stdio: ['ignore', 'pipe', 'inherit', 'ignore', 'ignore', 'pipe', 'pipe'] });
+    let out = '';
+    child.stdout!.on('data', d => (out += d));
+    let requested = '';
+    const extra = child.stdio as unknown as NodeJS.ReadWriteStream[];
+    const toChild = extra[6];
+    extra[5].on('data', d => {
+      requested += d;
+      if (requested.endsWith('\n')) toChild.write('0 2\nok');
+    });
+    await new Promise<void>(resolve => child.on('close', () => resolve()));
+    expect(requested).toBe('v1 /r /o 300 400 1 2\n');
+    expect(JSON.parse(out)).toEqual({ code: 0, log: 'ok' });
+  }, 30_000);
+
+  test('openHelperPipes finds nothing when fds 5 and 6 are not open', async () => {
+    const script = `import { openHelperPipes } from ${JSON.stringify(path.join(__dirname, 'picture'))}; console.log(String(openHelperPipes())); process.exit(0);`;
+    const r = Bun.spawnSync(['bun', '-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
+    expect(r.stdout.toString().trim()).toBe('null');
+  }, 30_000);
 });
