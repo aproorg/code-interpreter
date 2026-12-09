@@ -37,7 +37,7 @@ check "la-build still shows type errors when socketpair is denied" \
   "$(DOCKER_OPTS="--security-opt seccomp=$PWD/app-kit/fixtures/no-socketpair.json" run badcall)" "TS2554" "type check failed"
 check "in a job la-shot files a request and runs no Chrome" \
   "$(run good '&& SANDBOX_LANGUAGE=bash la-shot && cat /mnt/data/app/dist/.la-shot/request.json && ls /mnt/data/app/dist | tr "\\n" " "')" \
-  "la-shot: picture requested" '{"width":1280,"height":800}' "index.html $" "!NETWORK"
+  "la-shot: picture requested" '{"width":1024,"height":640}' "index.html $" "!NETWORK"
 check "in a job la-shot passes the size and leaves no old picture" \
   "$(run good '&& touch /mnt/data/app/dist/shot.png && SANDBOX_LANGUAGE=bash la-shot --width 900 --height 600 && cat /mnt/data/app/dist/.la-shot/request.json && ls /mnt/data/app/dist/.la-shot | tr "\\n" " " && ls /mnt/data/app/dist | tr "\\n" " "')" \
   '{"width":900,"height":600}' "index.html request.json index.html $"

@@ -44,8 +44,8 @@ if (import.meta.main) {
     const i = args.indexOf(name);
     return i >= 0 ? Number(args.splice(i, 2)[1]) || dflt : dflt;
   };
-  const width = flag("--width", 1280);
-  const height = flag("--height", 800);
+  const width = flag("--width", 1024);
+  const height = flag("--height", 640);
   const dir = args[0] ?? "/mnt/data/app";
   const page = join(dir, "dist/index.html");
   if (!existsSync(page)) { console.error(`la-shot: no ${page}; run la-build first`); process.exit(1); }
