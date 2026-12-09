@@ -277,7 +277,7 @@ describe('sandbox-picture-helper runs one fixed nsjail command for a good reques
     '--user', `65534:${uid}:1`, '--group', `65534:${gid}:1`,
     '-s', '/usr/bin:/bin', '-s', '/usr/lib:/lib', '-s', '/usr/lib64:/lib64',
     '-R', `${req}:/mnt/in`, '-B', `${out}:/mnt/data`,
-    ...(fs.existsSync('/etc/fonts') ? ['-R', '/etc/fonts'] : []),
+    ...(fs.existsSync('/etc/fonts') ? ['-R', '/etc/fonts'] : fs.existsSync('/sandbox-rootfs/etc/fonts') ? ['-R', '/sandbox-rootfs/etc/fonts:/etc/fonts'] : []),
     '--time_limit', '30', '--rlimit_as', 'inf', '--rlimit_fsize', '100', '--rlimit_nofile', '1024',
     '--rlimit_nproc', '256', '--rlimit_core', '0', '--rlimit_cpu', '30', '--rlimit_stack', 'soft', '--rlimit_memlock', '0',
     ...(cgroup ? ['--use_cgroupv2', '--cgroup_mem_max', '1073741824'] : []),
