@@ -41,3 +41,9 @@ check "in a job la-shot files a request and runs no Chrome" \
 check "in a job la-shot passes the size and leaves no old picture" \
   "$(run good '&& touch /mnt/data/app/dist/shot.png && SANDBOX_LANGUAGE=bash la-shot --width 900 --height 600 && cat /mnt/data/app/dist/.la-shot/request.json && ls /mnt/data/app/dist/.la-shot | tr "\\n" " " && ls /mnt/data/app/dist | tr "\\n" " "')" \
   '{"width":900,"height":600}' "index.html request.json index.html $"
+check "plain multi-file html builds to one page with css and js inlined" \
+  "$(run plain '&& cat /mnt/data/app/dist/index.html')" "la-build: ok" "#010203" "PLAINJS-marker" '<meta name="la-source"' \
+  '!<link' '!src=' '!style.css' '!app.js'
+check "plain page pictured with no errors" "$(run plain '&& la-shot')" "la-shot: no errors"
+check "plain page with a remote script url is refused" "$(run plainremote)" "la-build:.*https://cdn.example.com/lib.js" "!la-build: ok"
+check "main.tsx wins over index.html" "$(run both '&& cat /mnt/data/app/dist/index.html')" "la-build: ok" "main.tsx" "!PLAINJS-marker"
