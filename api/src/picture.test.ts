@@ -6,9 +6,8 @@ import * as path from 'path';
 import { PassThrough } from 'stream';
 import { config } from './config';
 import type { NsJailResult } from './nsjail';
-import { SECCOMP_POLICY } from './nsjail';
 import * as picture from './picture';
-import { PICTURE_SECCOMP_POLICY, derivePicturePolicy, takePicture, type PictureResult, type PictureShot } from './picture';
+import { JOB_SECCOMP_POLICY as SECCOMP_POLICY, PICTURE_SECCOMP_POLICY, derivePicturePolicy, takePicture, type PictureResult, type PictureShot } from './picture';
 
 const lines = (s: string): string[] => s.split('\n');
 const identity = { slot: 0, uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0, perJobUid: false };

@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { logger } from './logger';
-import { SECCOMP_POLICY, type NsJailResult } from './nsjail';
+import { buildArgs, type NsJailResult } from './nsjail';
 import { SANDBOX_FILE_MODE } from './validation';
 import {
   applySandboxPathPermissionsNoFollow,
@@ -29,7 +29,12 @@ export function derivePicturePolicy(job: string): string {
   return swap(p, 'sched_setaffinity, vmsplice,', 'sched_setaffinity, vmsplice, memfd_create,');
 }
 
-export const PICTURE_SECCOMP_POLICY = derivePicturePolicy(SECCOMP_POLICY);
+/* The job policy as the job jail gets it (read from its args, as scripts/dump-seccomp-policy.ts does), so nsjail.ts stays untouched. */
+export const JOB_SECCOMP_POLICY = ((args: string[]) => args[args.indexOf('--seccomp_string') + 1])(buildArgs({
+  logPath: '/tmp/nsjail-picture.log', pkgdir: '/pkgs/bash/5.2.0', timeout: 1000, memoryLimit: -1, envVars: {},
+  command: ['/bin/true'], identity: { slot: 0, uid: 65534, gid: 65534, perJobUid: false },
+}));
+export const PICTURE_SECCOMP_POLICY = derivePicturePolicy(JOB_SECCOMP_POLICY);
 
 const CHROME = '/usr/bin/chromium-headless-shell';
 const IN_DIR = '/mnt/in';

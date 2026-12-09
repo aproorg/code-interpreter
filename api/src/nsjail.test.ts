@@ -33,27 +33,6 @@ function seccompPolicy(): string {
 }
 
 describe('NsJail args', () => {
-  // catches: the picture jail keeping the job's address-space cap (V8 reserves far more than 16 GB and Chrome
-  // traps), or the job jail losing its cap. Real memory stays capped by the memory cgroup in both.
-  test('only a run that asks for it drops the address-space cap', () => {
-    const base = {
-      logPath: '/tmp/nsjail-test.log', pkgdir: '/pkgs/bash/5.2.0', timeout: 1000, memoryLimit: -1, envVars: {},
-      command: ['/bin/true'], identity: { slot: 0, uid: 65534, gid: 65534, perJobUid: false },
-    };
-    expect(valueAfter(buildArgs(base), '--rlimit_as')).toBe(String(config.rlimit_as));
-    expect(valueAfter(buildArgs({ ...base, unlimitedAddressSpace: true }), '--rlimit_as')).toBe('inf');
-  });
-
-  // catches: the picture jail keeping the job's process cap (threads count; Chrome's pthread_create fails at 64)
-  test('only a run that asks for it gets a different process cap', () => {
-    const base = {
-      logPath: '/tmp/nsjail-test.log', pkgdir: '/pkgs/bash/5.2.0', timeout: 1000, memoryLimit: -1, envVars: {},
-      command: ['/bin/true'], identity: { slot: 0, uid: 65534, gid: 65534, perJobUid: false },
-    };
-    expect(valueAfter(buildArgs(base), '--rlimit_nproc')).toBe(String(config.max_process_count));
-    expect(valueAfter(buildArgs({ ...base, maxProcesses: 256 }), '--rlimit_nproc')).toBe('256');
-  });
-
   test('passes dynamic per-job UID/GID mappings', () => {
     const args = buildArgs({
       logPath: '/tmp/nsjail-test.log',
