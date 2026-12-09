@@ -116,6 +116,12 @@ else
     # clone_newcgroup makes nsjail create cgroup v1 dirs and exit 255 when cgroups are unavailable
     sed -E '/^(cgroup_|clone_newcgroup)/d' "$NSJAIL_CONFIG_SOURCE" > "$NSJAIL_CONFIG"
     export NSJAIL_CONFIG
+    # Same for the picture jail's config, which sandbox-picture-helper reads from PICTURE_CFG.
+    PICTURE_CFG_SOURCE="$(dirname "$NSJAIL_CONFIG_SOURCE")/picture.cfg"
+    if [ -f "$PICTURE_CFG_SOURCE" ]; then
+        PICTURE_CFG="/tmp/picture-no-cgroup.cfg"
+        sed -E '/^(cgroup_|clone_newcgroup)/d' "$PICTURE_CFG_SOURCE" > "$PICTURE_CFG"
+    fi
 fi
 
 # Ensure the nobody user (UID 65534) exists for NsJail
@@ -204,6 +210,39 @@ fi
 rm -f "$SMOKE_LOG"
 rm -f "$SMOKE_STDERR"
 rm -rf "$SMOKE_DIR"
+
+# >>> picture helper
+# Chrome needs socketpair, which the supervisor filter below denies to the API and everything it starts, so the
+# picture jail is started by a helper that runs before the filter. The API gets its request pipe as fd 5 and its
+# reply pipe as fd 6. A missing or dead helper only costs pictures ("picture unavailable"), never the boot.
+PICTURE_HELPER_BIN="${PICTURE_HELPER_BIN:-/usr/local/bin/sandbox-picture-helper}"
+# Only the API image generates the picture policy (and ships Chrome); the launcher and worker images carry the helper
+# binary but not this file, so there pictures are unavailable by design.
+PICTURE_KAFEL="${PICTURE_KAFEL:-/sandbox_api/config/picture.kafel}"
+case "$SANDBOX_USE_CGROUPV2" in true|false) ;; *) echo "WARNING: SANDBOX_USE_CGROUPV2=$SANDBOX_USE_CGROUPV2 is neither true nor false; it counts as off" >&2 ;; esac
+if [ -x "$PICTURE_HELPER_BIN" ] && [ ! -f "$PICTURE_KAFEL" ]; then
+    echo "WARNING: $PICTURE_KAFEL is missing; pictures will report unavailable" >&2
+elif [ -x "$PICTURE_HELPER_BIN" ]; then
+    coproc PICTURE_HELPER { exec env "SANDBOX_USE_CGROUPV2=$SANDBOX_USE_CGROUPV2" ${PICTURE_CFG:+"PICTURE_CFG=$PICTURE_CFG"} "$PICTURE_HELPER_BIN"; }
+    picture_reply_fd="${PICTURE_HELPER[0]}"
+    picture_request_fd="${PICTURE_HELPER[1]}"
+    # bash marks a dup of a coproc fd close-on-exec, so reopen both pipe ends by path to get fds the API inherits.
+    exec 5>"/proc/$$/fd/$picture_request_fd" 6<"/proc/$$/fd/$picture_reply_fd" {picture_request_fd}>&- {picture_reply_fd}>&-
+    # A line the helper must refuse: proves it is alive and answering. SIGPIPE (a dead helper) must not end this script.
+    trap '' PIPE
+    printf 'smoke\n' >&5 || true
+    trap - PIPE
+    if IFS=' ' read -r -t 5 -u 6 picture_code picture_len && [ "$picture_code" = "-1" ]; then
+        IFS= read -r -N "$picture_len" -t 5 -u 6 _ || true
+        echo "Picture helper answered its smoke test"
+    else
+        echo "WARNING: picture helper did not answer its smoke test; pictures will report unavailable" >&2
+        exec 5>&- 6<&-
+    fi
+else
+    echo "WARNING: $PICTURE_HELPER_BIN is missing; pictures will report unavailable" >&2
+fi
+# <<< picture helper
 
 echo "Starting sandbox API server..."
 # Absolute path: the Lambda MicroVM guest does not carry the image PATH.

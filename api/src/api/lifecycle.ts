@@ -1,4 +1,7 @@
 import express, { Router, type Request, type Response } from 'express';
+import { execFile } from 'node:child_process';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { logger } from '../logger';
 import { bindSessionWorkspace, parseSessionBinding, unbindSessionWorkspace } from '../session-workspace';
 import { hostedAppSupervisor } from '../hosted-app';
@@ -82,7 +85,25 @@ function ackHook(hook: string) {
 }
 
 lifecycleRouter.post('/ready', ackHook('ready'));
-lifecycleRouter.post('/validate', ackHook('validate'));
+/** Take one practice picture with `la-shot` so Lambda prefetches Chrome's files into the snapshot; Chrome
+ *  exits after it, so nothing keeps running. Best effort: /validate still answers 200 when it fails. */
+export function warmPicture(command = 'la-shot', timeoutMs = 20_000): Promise<boolean> {
+  const dir = mkdtempSync('/tmp/la-warm-');
+  mkdirSync(join(dir, 'dist'));
+  writeFileSync(join(dir, 'dist/index.html'), '<!doctype html><meta charset="utf-8"><p>Þ ð æ</p>');
+  return new Promise((resolve) => {
+    execFile(command, [dir], { timeout: timeoutMs }, (err) => {
+      rmSync(dir, { recursive: true, force: true });
+      if (err) logger.warn({ err: err.message }, 'Practice picture failed');
+      resolve(err == null);
+    });
+  });
+}
+
+lifecycleRouter.post('/validate', async (req: Request, res: Response) => {
+  await warmPicture();
+  return ackHook('validate')(req, res);
+});
 
 lifecycleRouter.post('/run', express.json({ limit: '32kb' }), (req: Request, res: Response) => {
   const context = applyRunHook(req.body);

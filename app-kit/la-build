@@ -1,0 +1,102 @@
+#!/usr/bin/env -S bun --no-install
+// la-build: type-check and bundle a Live Artifact project into one dist/index.html, offline.
+// Usage: la-build [project dir, default /mnt/data/app]. Entry: src/main.tsx (or main.ts/main.jsx/main.js),
+// or src/index.html with relative CSS/JS links for a plain page (main.* wins when both exist).
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const KIT = process.env.LA_KIT ?? "/pkgs/app-kit";
+const MAX_PAGE = 1024 * 1024;
+const dir = process.argv[2] ?? "/mnt/data/app";
+const fail = (msg: string): never => { console.error(`la-build: ${msg}`); process.exit(1); };
+
+if (!existsSync(dir)) fail(`no project at ${dir}`);
+const entry = ["src/main.tsx", "src/main.ts", "src/main.jsx", "src/main.js"].map((f) => join(dir, f)).find(existsSync);
+const htmlEntry = join(dir, "src/index.html");
+if (!entry && !existsSync(htmlEntry)) fail(`no entry: write ${dir}/src/main.tsx or ${dir}/src/index.html`);
+if (entry && existsSync(htmlEntry)) console.log(`la-build: both ${entry.slice(dir.length + 1)} and src/index.html exist; building ${entry.slice(dir.length + 1)}`);
+const plain = !entry;
+const nm = join(dir, "node_modules");
+if (!existsSync(join(KIT, "node_modules"))) fail(`app kit missing at ${KIT} (the image has no /pkgs/app-kit)`);
+if (!existsSync(nm)) {
+  rmSync(nm, { force: true }); // a dangling link from a kit that was missing
+  symlinkSync(join(KIT, "node_modules"), nm);
+  // Bun caches directory entries at startup, so this process's bundler would not see the new link: run once more.
+  const again = Bun.spawnSync([process.execPath, "--no-install", import.meta.path, ...process.argv.slice(2)],
+    { stdin: "ignore", stdout: "inherit", stderr: "inherit" });
+  process.exit(again.exitCode ?? 1);
+}
+// A failed build leaves no page behind, so an old page can never be saved as if it were new.
+rmSync(join(dir, "dist/index.html"), { force: true });
+
+// Source fingerprint, stamped into the page. The server computes the same over the files it saves and refuses
+// a page whose stamp differs (a source changed after this build). Files: every regular file under the project
+// except top-level dist/ and any node_modules; sorted by path (bytes); each as "path\nlength\n" then the bytes.
+function sourceFiles(root: string, rel = ""): string[] {
+  const out: string[] = [];
+  for (const name of readdirSync(join(root, rel))) {
+    const path = rel ? `${rel}/${name}` : name;
+    if ((rel === "" && name === "dist") || name === "node_modules") continue;
+    const st = lstatSync(join(root, path));
+    if (st.isDirectory()) out.push(...sourceFiles(root, path));
+    else if (st.isFile()) out.push(path);
+  }
+  return out;
+}
+const fingerprint = createHash("sha256");
+for (const path of sourceFiles(dir).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))) {
+  const bytes = readFileSync(join(dir, path));
+  fingerprint.update(`${path}\n${bytes.length}\n`);
+  fingerprint.update(bytes);
+}
+const stamp = fingerprint.digest("hex");
+
+// 1. Type check (catches a wrong page-power call before the page ships). No pipes: the job jail denies socketpair.
+// A plain page has no TypeScript to check.
+const tsc = plain ? { exitCode: 0 } : Bun.spawnSync([process.execPath, join(KIT, "node_modules/typescript/bin/tsc"),
+  "--noEmit", "--strict", "--skipLibCheck", "--jsx", "react-jsx", "--target", "es2022", "--module", "esnext",
+  "--moduleResolution", "bundler", "--lib", "es2022,dom,dom.iterable", "--allowImportingTsExtensions",
+  "--types", "react,react-dom", "--typeRoots", join(KIT, "node_modules/@types"),
+  "--pretty", "false", entry!, join(KIT, "live.d.ts")], { cwd: dir, stdin: "ignore", stdout: "inherit", stderr: "inherit" });
+if (tsc.exitCode !== 0) {
+  fail("type check failed; fix the errors above and run la-build again");
+}
+
+// 2. Bundle.
+const remote = plain && readFileSync(htmlEntry, "utf8").match(/<(?:link|script)\b[^>]*\b(?:src|href)\s*=\s*["']?((?:https?:)?\/\/[^"'\s>]+)/i);
+if (remote) fail(`src/index.html links ${remote[1]}; the sandbox has no network: use relative files`);
+const out = await Bun.build({ entrypoints: [plain ? htmlEntry : entry!], target: "browser", minify: true,
+  define: { "process.env.NODE_ENV": '"production"' } });
+if (!out.success) {
+  for (const log of out.logs) console.error(String(log));
+  fail("bundle failed");
+}
+let js = "", css = "";
+const chunks = new Map<string, string>();
+for (const a of out.outputs) {
+  if (plain) chunks.set(a.path, await a.text());
+  else if (a.path.endsWith(".js")) js += await a.text();
+  else if (a.path.endsWith(".css")) css += await a.text();
+  else fail(`unsupported asset ${a.path}: import images as data or use plain CSS`);
+}
+
+// 3. One HTML file. `</script` and `</style` inside the code would close the tag early.
+const title = existsSync(join(dir, "title.txt")) ? readFileSync(join(dir, "title.txt"), "utf8").trim() : "Live Artifact";
+const esc = (s: string) => s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]!);
+const shell = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="la-source" content="${stamp}"><title>${esc(title)}</title><style>${css.replace(/<\/style/gi, "<\\/style")}</style></head><body><div id="root"></div><script type="module">${js.replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
+// A plain page keeps its own markup: Bun rewrites the tags to point at its chunks, and each chunk goes back inline.
+const plainHtml = () => {
+  const page = [...chunks].find(([p]) => p.endsWith(".html"))![1];
+  const code = (ref: string) => chunks.get([...chunks.keys()].find((p) => p.endsWith(ref.replace(/^\.\//, "")))!)!;
+  return page
+    .replace(/<link\b[^>]*\bhref="([^"]+\.css)"[^>]*>/g, (_, ref) => `<style>${code(ref).replace(/<\/style/gi, "<\\/style")}</style>`)
+    .replace(/<script\b([^>]*)\bsrc="([^"]+)"([^>]*)><\/script>/g, (_, a, ref, b) => `<script${(a + b).replace(/\s*crossorigin/, "")}>${code(ref).replace(/<\/script/gi, "<\\/script")}</script>`)
+    .replace("</head>", `<meta name="la-source" content="${stamp}"></head>`);
+};
+const html = plain ? plainHtml() : shell;
+const size = Buffer.byteLength(html);
+if (size > MAX_PAGE) fail(`page is ${size} bytes, over ${MAX_PAGE}; trim libraries or data`);
+mkdirSync(join(dir, "dist"), { recursive: true });
+writeFileSync(join(dir, "dist/index.html"), html);
+console.log(`la-build: ok ${join(dir, "dist/index.html")} ${size} bytes`);
