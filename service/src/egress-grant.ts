@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import type { ExecutionManifestClaims, ExecutionManifestInputFile } from './execution-manifest';
 import type * as t from './types';
+import { payloadRemoteMountFiles } from './service/remote-mounts';
 
 export const EGRESS_GRANT_HEADER = 'X-CodeAPI-Egress-Grant';
 export const EGRESS_ERROR_CODE_HEADER = 'X-CodeAPI-Error-Code';
@@ -364,8 +365,7 @@ function sandboxWorkspaceSessionId(): string {
 }
 
 function collectMaskedInputFiles(payload: t.PayloadBody): ExecutionManifestInputFile[] {
-  return payload.files
-    .filter(isPayloadFileRef)
+  return [...payload.files.filter(isPayloadFileRef), ...payloadRemoteMountFiles(payload)]
     .map(file => ({ id: file.id, session_id: file.storage_session_id, name: file.name }))
     .sort((a, b) => (
       a.session_id.localeCompare(b.session_id) ||
@@ -401,27 +401,32 @@ export function prepareSandboxEgress(args: {
     return handle;
   };
 
+  const maskRef = (file: t.PayloadFileRef): t.PayloadFileRef => ({
+    id: sealEgressHandle({
+      typ: 'object',
+      dir: 'read',
+      grant_id: args.grantId,
+      exec_id: claims.exec_id,
+      session_id: file.storage_session_id,
+      object_id: file.id,
+      name: file.name,
+      iat: now,
+      exp: claims.exp,
+    }, secret),
+    storage_session_id: readSessionHandle(file.storage_session_id),
+    name: file.name,
+  });
+
   const maskedPayload: t.PayloadBody = {
     ...args.payload,
-    files: args.payload.files.map(file => {
-      if (!isPayloadFileRef(file)) return { ...file };
-      return {
-        id: sealEgressHandle({
-          typ: 'object',
-          dir: 'read',
-          grant_id: args.grantId,
-          exec_id: claims.exec_id,
-          session_id: file.storage_session_id,
-          object_id: file.id,
-          name: file.name,
-          iat: now,
-          exp: claims.exp,
-        }, secret),
-        storage_session_id: readSessionHandle(file.storage_session_id),
-        name: file.name,
-      };
-    }),
+    files: args.payload.files.map(file => (isPayloadFileRef(file) ? maskRef(file) : { ...file })),
   };
+  if (args.payload.remote_mounts) {
+    maskedPayload.remote_mounts = args.payload.remote_mounts.map(mount => ({
+      path: mount.path,
+      entries: mount.entries.map(entry => (entry.file ? { ...entry, file: maskRef(entry.file) } : { ...entry })),
+    }));
+  }
 
   const outputSessionHandle = sealEgressHandle({
     typ: 'session',

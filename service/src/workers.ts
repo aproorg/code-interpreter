@@ -26,6 +26,7 @@ import {
 import { refreshEgressGrantClaims } from './sandbox-egress';
 import { buildSandboxExecuteRequest } from './sandbox-dispatch';
 import { prepareInputDelivery } from './runtime-session/input-delivery';
+import { gateRemoteMountFiles, remoteMountsRequiredField } from './service/remote-mounts';
 import { SessionFilesError } from './runtime-session/files';
 import { resolveRuntimeSessionForJob } from './runtime-session/job-policy';
 import {
@@ -50,6 +51,7 @@ import {
   validateQueuedExecutionProfile,
   validateQueuedSandboxBackend,
 } from './execution-profile';
+import { bullmqPrefix } from './redis-connection';
 import {
   BRIDGE_WORKSPACE_PROGRAMMATIC_MAX_FILE_BYTES,
   programmaticTransferReserveMs,
@@ -304,7 +306,7 @@ async function processJobInner(job: t.ExecuteJob): Promise<t.ExecuteResult> {
          * required and downstream callers always iterate it. Default to
          * `[]` so the strictened response type from Phase B doesn't
          * surface a regression that wasn't there before. */
-        files: files ?? [],
+        files: gateRemoteMountFiles(payload.remote_mounts != null, files ?? []),
         ...(responseData.deleted_files != null
           ? { deleted_files: responseData.deleted_files }
           : {}),
@@ -314,6 +316,10 @@ async function processJobInner(job: t.ExecuteJob): Promise<t.ExecuteResult> {
         ...(responseData.artifact_truncation != null
           ? { artifact_truncation: responseData.artifact_truncation }
           : {}),
+        ...remoteMountsRequiredField(
+          payload.remote_mounts != null,
+          responseData.remote_mounts_required,
+        ),
         stdout,
         stderr,
         ...(responseData.pending_tool_calls_payload != null
@@ -471,7 +477,7 @@ async function processJobInner(job: t.ExecuteJob): Promise<t.ExecuteResult> {
 // This enables horizontal scaling where any worker can process any job from the shared queue
 // Each worker respects its own concurrency limit based on its co-located sandbox capacity
 export const pyWorker = new Worker(queueNames.python, processJob, {
-  connection,
+  prefix: bullmqPrefix(), connection,
   concurrency: env.PYTHON_CONCURRENCY,
   limiter: {
     max: env.PYTHON_CONCURRENCY,
@@ -480,7 +486,7 @@ export const pyWorker = new Worker(queueNames.python, processJob, {
 });
 
 export const otherWorker = new Worker(queueNames.other, processJob, {
-  connection,
+  prefix: bullmqPrefix(), connection,
   concurrency: env.OTHER_CONCURRENCY,
   limiter: {
     max: env.OTHER_CONCURRENCY,
