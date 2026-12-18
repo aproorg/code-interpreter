@@ -3,7 +3,7 @@ import busboy from 'busboy';
 import { nanoid } from 'nanoid';
 import { Router } from 'express';
 import type { Response } from 'express';
-import { Readable } from 'stream';
+import type { Readable } from 'stream';
 import type * as t from '../types';
 import { checkServiceStartUp, checkServiceShutDown } from '../lifecycle';
 import { sessionAuth } from '../middleware/auth';
@@ -31,6 +31,7 @@ import { Jobs, Languages } from '../enum';
 import { FileRefAuthorizationError, authorizeRequestedFiles } from './file-authorization';
 import { gateRemoteMounts, loadedRemoteMountFiles, relabelMountFileError, withAuthorizedMountFiles } from './remote-mounts';
 import { createUploadSessionRegistrar } from './upload-session';
+import { toRequestBody } from './request-body';
 import { recordSessionOwnership } from '../session-ownership';
 import { normalizeProgrammaticTimeoutMs, prepareSandboxJobSecurity } from '../sandbox-egress';
 import {
@@ -74,7 +75,7 @@ async function putFileToFileServer(
     method: 'PUT',
     redirect: 'error',
     headers,
-    body: Readable.toWeb(file) as unknown as ReadableStream,
+    body: toRequestBody(file),
     signal,
     /* Required by the WHATWG fetch spec for streamed request bodies. */
     duplex: 'half',
