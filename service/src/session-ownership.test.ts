@@ -3,6 +3,7 @@ import { describe, expect, test } from 'bun:test';
 import {
   authorizeSessionOwnership,
   clearSessionOwnership,
+  denialStatus,
   recordSessionOwnership,
   sessionCacheKey,
   sessionOwnerKey,
@@ -161,5 +162,18 @@ describe('authorizeSessionOwnership', () => {
         allowExpiredCache: true,
       }),
     ).toEqual({ authorized: true, source: 'owner' });
+  });
+});
+
+describe('denialStatus', () => {
+  test('a read of a session whose cache key lapsed is a 404, so the caller re-uploads', () => {
+    expect(denialStatus('expired', false)).toBe(404);
+  });
+
+  test('another owner, and every denied delete, stay 403', () => {
+    expect(denialStatus('mismatch', false)).toBe(403);
+    expect(denialStatus('expired', true)).toBe(403);
+    expect(denialStatus('unknown', true)).toBe(403);
+    expect(denialStatus('mismatch', true)).toBe(403);
   });
 });
