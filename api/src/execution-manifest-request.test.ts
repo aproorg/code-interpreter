@@ -366,3 +366,76 @@ describe('execute request manifest validation', () => {
     }), 'malformed');
   });
 });
+
+describe('remote_mounts loaded refs in the manifest (cross-half: service collector vs runner check)', () => {
+  const mountRef = { id: 'drive_1', storage_session_id: 'sess_drive', name: 'a.csv' };
+  const mountBody = {
+    language: 'python',
+    version: '3.12',
+    session_id: 'sess_output',
+    files: [{ name: 'main.py', content: 'x' }],
+    remote_mounts: [{
+      path: '/mnt/google-drive',
+      entries: [
+        { path: 'a.csv', type: 'file', file: mountRef },
+        { path: 'stub.docx', type: 'file' },
+      ],
+    }],
+  };
+
+  function serviceClaims(payload: typeof mountBody, extra: Partial<ExecutionManifestClaims> = {}): ExecutionManifestClaims {
+    // Pinned from service/src/execution-manifest-claims.ts collectManifestInputFiles (mirrored in
+    // service/src/execution-manifest.test.ts): a loaded mount ref becomes { id, session_id, name }.
+    const input_files = payload.remote_mounts
+      ? [{ id: 'drive_1', session_id: 'sess_drive', name: 'a.csv' }]
+      : [];
+    return claims({
+      input_files,
+      read_sessions: [...new Set(input_files.map(file => file.session_id))],
+      output_session_id: 'sess_output',
+      execute_body_sha256: executionManifestBodySha256(payload),
+      ...extra,
+    });
+  }
+
+  test('accepts a body whose loaded mount ref is in the service-built manifest', () => {
+    const token = signExecutionManifest(serviceClaims(mountBody), SECRET);
+    expect(() => verifyExecuteRequestManifest({
+      headerValue: token, secret: SECRET, body: mountBody, nowSeconds: 150,
+    })).not.toThrow();
+  });
+
+  test('rejects a mount ref that is not in the manifest', () => {
+    const { remote_mounts: _unused, ...withoutMounts } = mountBody;
+    const token = signExecutionManifest(serviceClaims(withoutMounts as typeof mountBody), SECRET);
+    expectManifestError(() => verifyExecuteRequestManifest({
+      headerValue: token, secret: SECRET, body: mountBody, nowSeconds: 150,
+    }), 'scope_mismatch');
+  });
+
+  test('rejects an extra manifest file when the body has no mount refs', () => {
+    const token = signExecutionManifest(serviceClaims(mountBody), SECRET);
+    const { remote_mounts: _unused, ...withoutMounts } = mountBody;
+    expectManifestError(() => verifyExecuteRequestManifest({
+      headerValue: token, secret: SECRET, body: withoutMounts, nowSeconds: 150,
+    }), 'scope_mismatch');
+  });
+
+  test('never admits a mount ref input_cache_key through the legacy no-body-hash grace', () => {
+    const cachedBody = {
+      ...mountBody,
+      remote_mounts: [{
+        path: '/mnt/google-drive',
+        entries: [{ path: 'a.csv', type: 'file', file: { ...mountRef, input_cache_key: 'a'.repeat(64) } }],
+      }],
+    };
+    const legacy = { ...serviceClaims(cachedBody as never), execute_body_sha256: undefined };
+    expectManifestError(() => verifyExecuteRequestManifest({
+      headerValue: signExecutionManifest(legacy, SECRET),
+      secret: SECRET,
+      body: cachedBody,
+      nowSeconds: 150,
+      bodyHashRequiredAfterSeconds: 200,
+    }), 'scope_mismatch');
+  });
+});
