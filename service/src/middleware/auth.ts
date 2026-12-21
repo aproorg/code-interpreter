@@ -4,7 +4,7 @@ import { connection } from '../queue';
 import { isValidId } from '../utils';
 import { env } from '../config';
 import { resolveSessionKey, parseUploadSessionKeyInput, SessionKeyResolutionError } from '../session-key';
-import { authorizeSessionOwnership } from '../session-ownership';
+import { authorizeSessionOwnership, denialStatus } from '../session-ownership';
 import { LibreChatJwtAuthProvider, CodeApiJwtAuthError } from '../auth/librechat-jwt';
 import { applyPrincipal, type CodeApiPrincipal } from '../auth/principal';
 import { applyLocalPrincipal } from '../auth/local';
@@ -263,6 +263,12 @@ export const sessionAuth = async (req: AuthenticatedRequest, res: Response, next
     return res.status(500).json({ error: 'Internal server error' });
   }
   if (!ownership.authorized) {
+    const status = denialStatus(ownership.reason, isDelete);
+    if (status === 404) {
+      // Expected once a session outlives SESSION_CACHE_TTL: the caller uploads the file again.
+      logger.info(`Session expired for reads - Session ID: ${session_id} | File ID: ${fileId}`);
+      return res.status(404).json({ error: 'Session not found' });
+    }
     logger.error(`Unauthorized ${isDelete ? 'delete' : 'download'}: Cached session key: ${ownership.cachedSessionKey} | Expected session key: ${sessionKey} | Session ID: ${session_id} | File ID: ${fileId} | Reason: ${ownership.reason}`);
     return res.status(403).json({ error: 'Unauthorized' });
   }
