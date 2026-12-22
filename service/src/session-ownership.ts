@@ -124,3 +124,14 @@ export async function authorizeSessionOwnership(
   }
   return { authorized: false, reason: 'mismatch', cachedSessionKey: recordedOwner };
 }
+
+/**
+ * The HTTP status for a denied request. A read of a session whose cache key
+ * has lapsed is a 404: nobody can read or mount its objects any more, so for
+ * the caller the session is gone. LibreChat re-uploads a file whose session
+ * answers 404 and keeps probing one that answers 403, every turn, without
+ * ever restoring it. A session recorded for another owner stays 403.
+ */
+export function denialStatus(reason: SessionOwnershipDenial, isDelete: boolean): 403 | 404 {
+  return reason === 'expired' && !isDelete ? 404 : 403;
+}
