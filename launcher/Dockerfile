@@ -39,15 +39,19 @@ RUN git apply /tmp/nsjail-anonymous-control.patch && make -j$(nproc) NL3_EXISTS=
 COPY api/src/spec-guard.c /tmp/spec-guard.c
 COPY api/src/tool-call-pipe-bridge.c /tmp/tool-call-pipe-bridge.c
 COPY api/src/anonymous-pipes.c /tmp/anonymous-pipes.c
+COPY api/src/supervisor-denies.h /tmp/supervisor-denies.h
 COPY api/src/supervisor-policy.c /tmp/supervisor-policy.c
+COPY api/src/picture-chrome-args.h /tmp/picture-chrome-args.h
+COPY api/src/picture-helper.c /tmp/picture-helper.c
 COPY --from=node:22.23.4-slim /usr/local/include/node /usr/local/include/node
 COPY docker/rootfs-setup.c /tmp/rootfs-setup.c
 RUN gcc -shared -fPIC -O2 -Wall -Wextra -Werror -I/usr/local/include/node -o /usr/local/lib/anonymous-pipes.node /tmp/anonymous-pipes.c \
     && gcc -O2 -static -Wall -Wextra -Werror -o /usr/local/bin/sandbox-supervisor-policy /tmp/supervisor-policy.c \
+    && gcc -O2 -static -Wall -Wextra -Werror -o /usr/local/bin/sandbox-picture-helper /tmp/picture-helper.c \
     && gcc -O2 -static -Wall -Wextra -Werror -o /usr/local/bin/tool-call-pipe-bridge /tmp/tool-call-pipe-bridge.c \
     && gcc -O2 -static -o /usr/local/bin/spec-guard /tmp/spec-guard.c \
     && gcc -O2 -static -o /usr/local/bin/sandbox-rootfs-setup /tmp/rootfs-setup.c \
-    && chmod 0111 /usr/local/bin/spec-guard /usr/local/bin/sandbox-rootfs-setup
+    && chmod 0111 /usr/local/bin/spec-guard /usr/local/bin/sandbox-picture-helper /usr/local/bin/sandbox-rootfs-setup
 
 FROM oven/bun:1.4.4-debian AS sandbox-build
 
@@ -77,6 +81,7 @@ COPY --from=nsjail-builder /nsjail/nsjail /usr/sbin/nsjail
 COPY --from=nsjail-builder /usr/local/bin/spec-guard /usr/local/bin/spec-guard
 COPY --from=nsjail-builder /usr/local/bin/tool-call-pipe-bridge /usr/local/bin/tool-call-pipe-bridge
 COPY --from=nsjail-builder /usr/local/bin/sandbox-supervisor-policy /usr/local/bin/sandbox-supervisor-policy
+COPY --from=nsjail-builder /usr/local/bin/sandbox-picture-helper /usr/local/bin/sandbox-picture-helper
 COPY --from=nsjail-builder /usr/local/lib/anonymous-pipes.node /usr/local/lib/anonymous-pipes.node
 ENV SANDBOX_PIPE_ADDON=/usr/local/lib/anonymous-pipes.node
 COPY --from=node:22.23.4-slim /usr/local/bin/node /usr/local/bin/node

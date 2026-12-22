@@ -4,6 +4,7 @@ import {
   applyRunHook,
   getMicrovmRunContext,
   resetMicrovmRunContextForTests,
+  warmPicture,
 } from './lifecycle';
 
 afterEach(resetMicrovmRunContextForTests);
@@ -55,5 +56,12 @@ describe('MicroVM /run hook context', () => {
 
   test('hook base path matches the AWS well-known prefix', () => {
     expect(LIFECYCLE_HOOK_BASE_PATH).toBe('/aws/lambda-microvms/runtime/v1');
+  });
+});
+
+describe('MicroVM /validate practice picture', () => {
+  test('reports success when the picture command succeeds and failure when it is missing', async () => {
+    expect(await warmPicture('true')).toBe(true);
+    expect(await warmPicture('/nonexistent/la-shot')).toBe(false);
   });
 });

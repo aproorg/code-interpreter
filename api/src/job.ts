@@ -13,6 +13,7 @@ import type { Runtime } from './runtime';
 import { logger as rootLogger } from './logger';
 import { getRuntimes } from './runtime';
 import { execute } from './nsjail';
+import { takePicture } from './picture';
 import { config } from './config';
 import { recordCleanupResources } from './cleanup-metrics';
 import { internalServiceHeaders } from './internal-service-auth';
@@ -155,6 +156,12 @@ export function aggregateBashExtras(
     mergeDelimitedEnvEntries('NODE_PATH', source, envVars, seenNodePathEntries);
   }
   return extraPkgdirs;
+}
+
+/** The page kit (la-build, la-shot libraries) lives in /pkgs/app-kit; bash jobs mount it when it is installed. */
+export function withAppKit(extraPkgdirs: string[] | undefined): string[] | undefined {
+  const kit = path.join(config.packages_directory, 'app-kit');
+  return fs.existsSync(kit) ? [...(extraPkgdirs ?? []), kit] : extraPkgdirs;
 }
 
 function rememberPreferredNodeModules(
@@ -1708,7 +1715,7 @@ export class Job {
     let extraPkgdirs: string[] | undefined;
     if (this.runtime.language === 'bash') {
       const linkTarget: { nodeModulesPath?: string } = {};
-      extraPkgdirs = aggregateBashExtras(this.runtime.pkgdir, envVars, undefined, linkTarget);
+      extraPkgdirs = withAppKit(aggregateBashExtras(this.runtime.pkgdir, envVars, undefined, linkTarget));
       ensureNodeModulesSymlink(this.submissionDir, linkTarget.nodeModulesPath);
     }
 
@@ -1787,6 +1794,17 @@ export class Job {
         this.memory_limits.run,
         this.stdin,
       );
+    }
+
+    if (run && this.runtime.language === 'bash') {
+      await takePicture({
+        submissionDir: this.submissionDir,
+        identity: this.sandboxIdentity(),
+        pkgdir: this.runtime.pkgdir,
+        memoryLimit: this.memory_limits.run,
+        outputMaxSize: this.runtime.output_max_size,
+        run,
+      });
     }
 
     await this.handleSessionFiles();

@@ -1,0 +1,86 @@
+#!/usr/bin/env bun
+// la-shot: open a built Live Artifact page from disk in headless Chrome, with all network blocked and stub
+// page powers, save a picture and print the page's console errors. Nothing leaves the box.
+// Usage: la-shot [project dir, default /mnt/data/app] [--width N] [--height N]
+// Output: <dir>/dist/shot.png; console and page errors on stdout. Exit 1 when the page throws or logs an error.
+// In a job (SANDBOX_LANGUAGE set) Chrome cannot run beside the code, so la-shot only files a request in
+// <dir>/dist/.la-shot; the server takes the picture after the job and appends the same report to the output.
+// Optional <dir>/shot-data.json gives canned answers: {"mcp": {"server/tool": "<tool text>"}, "db": {"path": <doc>}}.
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+// The Chrome flags and the report format below are copied in api/src/picture.ts; api/src/picture.test.ts keeps both in step.
+export const chromeArgs = (tmp: string, shot: string, url: string, width: number, height: number) => [
+  "--no-sandbox", "--disable-gpu", "--no-first-run", "--no-zygote", "--disable-dev-shm-usage",
+  `--user-data-dir=${join(tmp, "profile")}`, `--crash-dumps-dir=${tmp}`,
+  "--host-resolver-rules=MAP * ~NOTFOUND", "--proxy-server=http://0.0.0.0:1", "--proxy-bypass-list=<-loopback>",
+  "--enable-logging=stderr", "--v=0", `--window-size=${width},${height}`, "--virtual-time-budget=3000",
+  `--screenshot=${shot}`, url];
+
+export const consoleLines = (log: string, url: string) => log.split("\n").filter((l) => /CONSOLE|Uncaught/.test(l))
+  .map((l) => l.replace(/^\[[^\]]*\]\s*/, "").replace(url, "index.html"));
+
+export function summary(lines: string[], shot: string) {
+  const bad = lines.filter((l) => /"(Uncaught|console\.error: )/.test(l)).length;
+  return { errors: bad, text: `la-shot: ${bad ? `${bad} error(s)` : "no errors"}; picture ${shot} (it is shown to you with this result)` };
+}
+
+// Stub powers: same shapes as the viewer's runtime, canned data only, no calls out.
+export const stubFor = (data: string) => `<script>(function(){var d=${JSON.stringify(JSON.parse(data)).replace(/</g, "\\u003c")};var db=d.db||{};var mcp=d.mcp||{};
+var nf=function(){var e=new Error("not_found");e.code="not_found";return Promise.reject(e)};
+var p={db:{doc:function(k){return{get:function(){return k in db?Promise.resolve(db[k]):nf()},set:function(v){db[k]=v;return Promise.resolve(v)},delete:function(){delete db[k];return Promise.resolve(true)}}},
+list:function(pre){pre=pre||"";return Promise.resolve(Object.keys(db).filter(function(k){return k.indexOf(pre)===0}).map(function(k){return{path:k,doc:db[k],version:1,updatedAt:"2026-01-01T00:00:00.000Z",authorId:"preview"}}))},onChange:function(){}},
+user:{id:"preview",name:"Preview",isOwner:true,canEdit:true},
+mcp:{call:function(s,t){var k=s+"/"+t;if(k in mcp)return Promise.resolve(typeof mcp[k]==="string"?mcp[k]:JSON.stringify(mcp[k]));console.warn("la-shot: no canned answer for mcp "+k+" (add it to shot-data.json)");return Promise.resolve("{}")}},
+assets:{list:function(){return Promise.resolve([])},url:function(){return Promise.resolve("")},upload:function(){return Promise.resolve({})}},
+downloads:{save:function(){return Promise.resolve({})}},
+sample:{ask:function(){return Promise.resolve("(sample answer in the picture run)")}}};
+window.live={use:function(n){return Promise.resolve(p[n]||null)}};
+var ce=console.error;console.error=function(){ce.call(console,"console.error: "+Array.prototype.map.call(arguments,String).join(" "))};})();</script>`;
+
+if (import.meta.main) {
+  const args = process.argv.slice(2);
+  const flag = (name: string, dflt: number) => {
+    const i = args.indexOf(name);
+    return i >= 0 ? Number(args.splice(i, 2)[1]) || dflt : dflt;
+  };
+  const width = flag("--width", 1024);
+  const height = flag("--height", 640);
+  const dir = args[0] ?? "/mnt/data/app";
+  const page = join(dir, "dist/index.html");
+  if (!existsSync(page)) { console.error(`la-shot: no ${page}; run la-build first`); process.exit(1); }
+
+  const data = existsSync(join(dir, "shot-data.json")) ? readFileSync(join(dir, "shot-data.json"), "utf8") : "{}";
+  const stub = stubFor(data);
+  const html = readFileSync(page, "utf8");
+  const at = html.search(/<head[^>]*>/i);
+  const withStub = at < 0 ? stub + html : html.replace(/<head[^>]*>/i, (h) => h + stub);
+  const shot = join(dir, "dist/shot.png");
+
+  if (process.env.SANDBOX_LANGUAGE) {
+    rmSync(shot, { force: true });
+    const req = join(dir, "dist/.la-shot");
+    mkdirSync(req, { recursive: true });
+    writeFileSync(join(req, "index.html"), withStub);
+    writeFileSync(join(req, "request.json"), JSON.stringify({ width, height }));
+    console.log("la-shot: picture requested; the report and dist/shot.png come at the end of this output");
+    process.exit(0);
+  }
+
+  const tmp = mkdtempSync("/tmp/la-shot-");
+  try {
+    const index = join(tmp, "index.html");
+    writeFileSync(index, withStub);
+    const chrome = Bun.spawnSync([process.env.LA_CHROME ?? "chromium-headless-shell",
+      ...chromeArgs(tmp, shot, `file://${index}`, width, height)], { stdout: "pipe", stderr: "pipe", timeout: 30_000 });
+    const log = chrome.stderr.toString() + chrome.stdout.toString();
+    const lines = consoleLines(log, `file://${index}`);
+    for (const l of lines) console.log(l);
+    if (!existsSync(shot)) { console.error(`la-shot: Chrome made no picture (exit ${chrome.exitCode})\n${log.slice(-2000)}`); process.exit(1); }
+    const done = summary(lines, shot);
+    console.log(done.text);
+    process.exit(done.errors ? 1 : 0);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}

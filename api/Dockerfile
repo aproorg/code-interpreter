@@ -34,15 +34,19 @@ RUN git apply /tmp/nsjail-anonymous-control.patch && make -j$(nproc) NL3_EXISTS=
 COPY api/src/spec-guard.c /tmp/spec-guard.c
 COPY api/src/tool-call-pipe-bridge.c /tmp/tool-call-pipe-bridge.c
 COPY api/src/anonymous-pipes.c /tmp/anonymous-pipes.c
+COPY api/src/supervisor-denies.h /tmp/supervisor-denies.h
 COPY api/src/supervisor-policy.c /tmp/supervisor-policy.c
+COPY api/src/picture-chrome-args.h /tmp/picture-chrome-args.h
+COPY api/src/picture-helper.c /tmp/picture-helper.c
 COPY --from=node:22.23.4-slim /usr/local/include/node /usr/local/include/node
 COPY docker/rootfs-setup.c /tmp/rootfs-setup.c
 RUN gcc -shared -fPIC -O2 -Wall -Wextra -Werror -I/usr/local/include/node -o /usr/local/lib/anonymous-pipes.node /tmp/anonymous-pipes.c \
     && gcc -O2 -static -Wall -Wextra -Werror -o /usr/local/bin/sandbox-supervisor-policy /tmp/supervisor-policy.c \
+    && gcc -O2 -static -Wall -Wextra -Werror -o /usr/local/bin/sandbox-picture-helper /tmp/picture-helper.c \
     && gcc -O2 -static -Wall -Wextra -Werror -o /usr/local/bin/tool-call-pipe-bridge /tmp/tool-call-pipe-bridge.c \
     && gcc -O2 -static -o /usr/local/bin/spec-guard /tmp/spec-guard.c \
     && gcc -O2 -static -o /usr/local/bin/sandbox-rootfs-setup /tmp/rootfs-setup.c \
-    && chmod 0111 /usr/local/bin/spec-guard /usr/local/bin/sandbox-rootfs-setup
+    && chmod 0111 /usr/local/bin/spec-guard /usr/local/bin/sandbox-picture-helper /usr/local/bin/sandbox-rootfs-setup
 
 COPY docker/lo-socket-shim.c /tmp/lo-socket-shim.c
 RUN gcc -O2 -shared -fPIC -Wall -Wextra -Werror -o /usr/local/lib/lo-socket-shim.so /tmp/lo-socket-shim.c
@@ -110,6 +114,14 @@ COPY javascript-packages.txt /javascript-packages.txt
 RUN chmod +x /package-init.sh && FORCE_REBUILD=true /package-init.sh
 
 # ============================================================================
+# App kit for Live Artifact projects (`la-build`): pinned React and TypeScript,
+# installed here so the sandbox builds offline. Inputs: app-kit/package.json + bun.lock.
+# ============================================================================
+FROM oven/bun:1.4.4-debian AS app-kit-builder
+COPY app-kit/package.json app-kit/bun.lock app-kit/live.d.ts /pkgs/app-kit/
+RUN cd /pkgs/app-kit && bun install --frozen-lockfile && rm -rf /root/.bun/install/cache
+
+# ============================================================================
 # Stage 2: Build sandbox rootfs
 # ============================================================================
 FROM oven/bun:1.4.4-debian AS sandbox-build
@@ -130,6 +142,7 @@ RUN apt-get update && \
     poppler-utils \
     fonts-dejavu \
     fonts-liberation \
+    chromium-headless-shell \
     libnl-route-3-200 \
     libprotobuf32 \
     libffi8 \
@@ -191,6 +204,7 @@ COPY --from=nsjail-builder /nsjail/nsjail /usr/sbin/nsjail
 COPY --from=nsjail-builder /usr/local/bin/spec-guard /usr/local/bin/spec-guard
 COPY --from=nsjail-builder /usr/local/bin/tool-call-pipe-bridge /usr/local/bin/tool-call-pipe-bridge
 COPY --from=nsjail-builder /usr/local/bin/sandbox-supervisor-policy /usr/local/bin/sandbox-supervisor-policy
+COPY --from=nsjail-builder /usr/local/bin/sandbox-picture-helper /usr/local/bin/sandbox-picture-helper
 COPY --from=nsjail-builder /usr/local/lib/anonymous-pipes.node /usr/local/lib/anonymous-pipes.node
 ENV SANDBOX_PIPE_ADDON=/usr/local/lib/anonymous-pipes.node
 RUN chmod +x /usr/sbin/nsjail
@@ -213,6 +227,9 @@ COPY api/tsconfig.json ./
 COPY api/src ./src
 COPY shared /shared
 COPY api/config ./config
+# The picture jail's seccomp policy is derived from the job policy in code; the helper hands this file to nsjail.
+COPY api/scripts/gen-picture.ts ./scripts/gen-picture.ts
+RUN bun scripts/gen-picture.ts kafel > config/picture.kafel && test -s config/picture.kafel
 
 RUN bun run build
 
@@ -233,7 +250,8 @@ RUN rm -f /usr/bin/nsenter /usr/bin/unshare /usr/bin/chroot /usr/sbin/chroot \
 COPY api/src/entrypoint.sh ./entrypoint.sh
 COPY api/src/guest-dns.sh ./guest-dns.sh
 COPY api/src/hosted-app-launcher.sh /usr/local/bin/codeapi-hosted-app-launcher
-RUN chmod +x ./entrypoint.sh /usr/local/bin/codeapi-hosted-app-launcher
+COPY app-kit/la-build app-kit/la-shot /usr/local/bin/
+RUN chmod +x ./entrypoint.sh /usr/local/bin/codeapi-hosted-app-launcher /usr/local/bin/la-build /usr/local/bin/la-shot
 
 # ============================================================================
 # Stage 2b: AWS Lambda MicroVM container base image
@@ -248,6 +266,7 @@ RUN chmod +x ./entrypoint.sh /usr/local/bin/codeapi-hosted-app-launcher
 FROM sandbox-build AS lambda-microvm-runner
 
 COPY --from=package-builder /pkgs /pkgs
+COPY --from=app-kit-builder /pkgs/app-kit /pkgs/app-kit
 
 ENV PORT=8080 \
     SANDBOX_PACKAGES_DIRECTORY=/pkgs \
@@ -350,6 +369,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=sandbox-build / /sandbox-rootfs/
 COPY --from=package-builder /pkgs /sandbox-rootfs/pkgs
+COPY --from=app-kit-builder /pkgs/app-kit /sandbox-rootfs/pkgs/app-kit
 COPY docker/build-rootfs-image.sh /usr/local/bin/build-rootfs-image.sh
 
 RUN sed -i '/^cgroup_mem_swap_max/d' /sandbox-rootfs/sandbox_api/config/sandbox.cfg \
