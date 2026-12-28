@@ -213,8 +213,27 @@ function readBaseConfig(): string {
  * embedded backslashes and double-quotes defensively in case future
  * callers pass arbitrary paths in. The cfg syntax is C-like so only those
  * two characters need escaping inside a string literal. */
-export function renderJobConfigOverlay(submissionDir: string): string {
-  const escaped = submissionDir.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+export function renderJobConfigOverlay(
+  submissionDir: string,
+  extraBinds: ReadonlyArray<{ src: string; dst: string; rw?: boolean }> = [],
+): string {
+  const escape = (value: string): string => value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const escaped = escape(submissionDir);
+  /* Remote-mount trees (rw: copy-on-write scratch) and the hook dir (read-only),
+   * same hardening flags as /mnt/data. Empty for requests without remote_mounts,
+   * so the overlay is unchanged for them. */
+  const extraBlocks = extraBinds.flatMap(bind => [
+    'mount {',
+    `    src: "${escape(bind.src)}"`,
+    `    dst: "${escape(bind.dst)}"`,
+    '    is_bind: true',
+    `    rw: ${bind.rw === true}`,
+    '    noexec: true',
+    '    nosuid: true',
+    '    nodev: true',
+    '}',
+    '',
+  ]);
   return [
     '',
     '# Per-job submission workspace bind. Dynamic because the source path',
@@ -231,6 +250,7 @@ export function renderJobConfigOverlay(submissionDir: string): string {
     '    nodev: true',
     '}',
     '',
+    ...extraBlocks,
   ].join('\n');
 }
 
@@ -247,6 +267,8 @@ interface ExecuteOptions {
   identity: SandboxJobIdentity;
   enableToolCallPipes?: boolean;
   suppressSuccessLogs?: boolean;
+  /* Extra binds for remote_mounts (host src -> in-jail dst; rw only for mount trees). */
+  extraBinds?: Array<{ src: string; dst: string; rw?: boolean }>;
 }
 
 export async function execute(opts: ExecuteOptions, setupGate: NsJailSetupGate = defaultNsJailSetupGate): Promise<NsJailResult> {
@@ -263,12 +285,13 @@ export async function execute(opts: ExecuteOptions, setupGate: NsJailSetupGate =
     identity,
     enableToolCallPipes,
     suppressSuccessLogs,
+    extraBinds,
   } = opts;
   const logId = nanoid();
   const logPath = `/tmp/nsjail-${logId}.log`;
   const cfgPath = `/tmp/nsjail-${logId}.cfg`;
 
-  fs.writeFileSync(cfgPath, readBaseConfig() + renderJobConfigOverlay(submissionDir), { mode: 0o600 });
+  fs.writeFileSync(cfgPath, readBaseConfig() + renderJobConfigOverlay(submissionDir, extraBinds), { mode: 0o600 });
 
   const nsjailArgs = buildArgs({
     logPath,
